@@ -4,9 +4,15 @@ from __future__ import annotations
 
 import json
 
-from app.llm.client import generate_structured
+from app.llm.crew import PROJECT_PLANNER, run_agent
 from app.models import ArtifactKind, StageKind
-from app.orchestrator.base import ProducedArtifact, StageContext, StageResult, artifact_data
+from app.orchestrator.base import (
+    ProducedArtifact,
+    StageContext,
+    StageResult,
+    artifact_data,
+    revision_context,
+)
 from app.schemas.plan import ProjectPlan
 
 SYSTEM = """\
@@ -47,9 +53,11 @@ class PlanStage:
         requirements = artifact_data(ctx.run, ArtifactKind.REQUIREMENTS)
         prompt = USER_TEMPLATE.format(requirements=json.dumps(requirements, indent=2))
         if ctx.feedback:
+            prompt += revision_context(ctx.run, ArtifactKind.PLAN)
             prompt += FEEDBACK_TEMPLATE.format(feedback=ctx.feedback)
 
-        result = await generate_structured(
+        result = await run_agent(
+            PROJECT_PLANNER,
             output_model=ProjectPlan,
             system=SYSTEM,
             user=prompt,

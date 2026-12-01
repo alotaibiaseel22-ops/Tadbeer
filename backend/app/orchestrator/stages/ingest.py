@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
-from sqlalchemy import select
-
-from app.llm.client import generate_structured
+from app.llm.crew import REQUIREMENTS_ANALYST, run_agent
 from app.models import ArtifactKind, SlackMessage, StageKind
-from app.orchestrator.base import ProducedArtifact, StageContext, StageFailed, StageResult
+from app.orchestrator.base import (
+    ProducedArtifact,
+    StageContext,
+    StageFailed,
+    StageResult,
+    revision_context,
+)
 from app.schemas.requirements import Requirements
+from app.store import store
 
 #: Below this, there is no conversation to speak of — see the check in run().
 MIN_CONVERSATION_CHARS = 40
@@ -93,9 +98,11 @@ class IngestStage:
 
         prompt = USER_TEMPLATE.format(conversation=conversation)
         if ctx.feedback:
+            prompt += revision_context(ctx.run, ArtifactKind.REQUIREMENTS)
             prompt += FEEDBACK_TEMPLATE.format(feedback=ctx.feedback)
 
-        result = await generate_structured(
+        result = await run_agent(
+            REQUIREMENTS_ANALYST,
             output_model=Requirements,
             system=SYSTEM,
             user=prompt,
@@ -125,20 +132,5 @@ class IngestStage:
         )
 
     async def _load_messages(self, ctx: StageContext) -> list[SlackMessage]:
-        """Messages belonging to this run's conversation, oldest first.
-
-        Matched on channel plus thread rather than on run_id, because messages
-        are captured as they arrive and only claimed by a run afterwards.
-        """
-        query = select(SlackMessage).where(SlackMessage.is_bot.is_(False))
-
-        if ctx.run.slack_channel_id:
-            query = query.where(SlackMessage.channel_id == ctx.run.slack_channel_id)
-            if ctx.run.slack_thread_ts:
-                query = query.where(SlackMessage.thread_ts == ctx.run.slack_thread_ts)
-        else:
-            query = query.where(SlackMessage.run_id == ctx.run.id)
-
-        query = query.order_by(SlackMessage.ts)
-        result = await ctx.session.execute(query)
-        return list(result.scalars())
+        """Messages belonging to this run's conversation, oldest first."""
+        return store.conversation_for(ctx.run)

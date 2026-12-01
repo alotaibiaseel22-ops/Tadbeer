@@ -1,8 +1,12 @@
-"""Validated work-breakdown structure published to Asana."""
+"""Validated work-breakdown structure published to ClickUp."""
 
 from __future__ import annotations
 
+from typing import Annotated
+
 from pydantic import BaseModel, Field
+
+from app.schemas.common import clamped
 
 
 class WbsTask(BaseModel):
@@ -11,10 +15,13 @@ class WbsTask(BaseModel):
     name: str = Field(description="Action-oriented task name")
     description: str = Field(description="Task scope and completion criteria")
     owner_role: str = Field(description="Role responsible for delivery")
-    estimate_days: int = Field(ge=1, le=120, description="Estimated working days")
+    # A milestone often arrives as 0 days; it still occupies a day in ClickUp.
+    estimate_days: Annotated[int, clamped(1, 120)] = Field(
+        ge=1, le=120, description="Estimated working days, at least 1"
+    )
     depends_on: list[str] = Field(description="Earlier local task ids that must finish first")
     constraints: list[str] = Field(description="Constraints relevant to this task")
-    due_offset_days: int | None = Field(
+    due_offset_days: Annotated[int | None, clamped(1, 730)] = Field(
         default=None,
         ge=1,
         le=730,

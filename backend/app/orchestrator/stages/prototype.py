@@ -11,9 +11,10 @@ from __future__ import annotations
 import json
 import logging
 
+from app import projects
 from app.integrations.github import GitHubClient, slugify
 from app.integrations.vercel import VercelClient
-from app.llm.client import generate_structured
+from app.llm.crew import PROTOTYPE_DEVELOPER, run_agent
 from app.models import ArtifactKind, StageKind
 from app.orchestrator.base import (
     ProducedArtifact,
@@ -21,6 +22,7 @@ from app.orchestrator.base import (
     StageFailed,
     StageResult,
     artifact_data,
+    revision_context,
 )
 from app.schemas.design import Diagram
 from app.schemas.prototype import ENTRY_POINT, Prototype, problems
@@ -98,6 +100,7 @@ class PrototypeStage:
             design=_design_brief(diagrams),
         )
         if ctx.feedback:
+            prompt += revision_context(ctx.run, ArtifactKind.PROTOTYPE_FILES)
             prompt += FEEDBACK_TEMPLATE.format(feedback=ctx.feedback)
 
         prototype, input_tokens, output_tokens = await self._generate(prompt)
@@ -105,12 +108,20 @@ class PrototypeStage:
         files = prototype.file_map()
         files["README.md"] = readme(ctx.run.title, prototype, diagrams)
 
-        repo_name, repo_url = await GitHubClient().publish(
-            repo_name=slugify(ctx.run.title),
-            description=prototype.tagline,
-            files=files,
-            message=f"Generated prototype for {ctx.run.title}",
-        )
+        project = projects.for_run(ctx.run)
+        message = f"Generated prototype for {ctx.run.title}"
+        if project is not None:
+            # The project's own repository; the prototype goes in prototype/.
+            repo_name, repo_url = await GitHubClient().publish_to_repo(
+                repo=project.github_repo, files=files, message=message
+            )
+        else:
+            repo_name, repo_url = await GitHubClient().publish(
+                repo_name=slugify(ctx.run.title),
+                description=prototype.tagline,
+                files=files,
+                message=message,
+            )
         live_url = await VercelClient().deploy(name=repo_name, files=files)
 
         return StageResult(
@@ -141,7 +152,8 @@ class PrototypeStage:
         found: list[str] = []
 
         for attempt in range(2):
-            result = await generate_structured(
+            result = await run_agent(
+                PROTOTYPE_DEVELOPER,
                 output_model=Prototype,
                 system=SYSTEM,
                 user=prompt

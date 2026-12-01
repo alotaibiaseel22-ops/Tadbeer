@@ -1,22 +1,25 @@
 """End-to-end acceptance: a seeded conversation to a live prototype.
 
 This is both the test and the demo script. It drives a real run through all six
-stages against the real Gemini, Asana, GitHub and Vercel APIs, then checks the
+stages against the real OpenAI, ClickUp, GitHub and Vercel APIs, then checks the
 five things that have to be true for the project to have done what it claims:
 
-1. An Asana project exists with sections, tasks and at least one dependency.
+1. A ClickUp folder exists with phase lists, tasks and at least one dependency.
 2. Four Mermaid diagrams exist and all parse.
 3. A GitHub repository holds the prototype with the diagrams in its README.
 4. The Vercel URL serves the prototype over HTTP 200.
 5. Every stage is COMPLETE and every artifact is present.
 
-It approves the plan automatically. That is the one thing it cannot check —
-whether a human agreed — so the approval gate is exercised for real in the
+It approves every stage automatically. That is the one thing it cannot check —
+whether a human agreed — so the approval gates are exercised for real in the
 Slack demo instead.
 
+Pipeline state is in memory, so this script seeds the canned conversation into
+its own process and drives and verifies the run there. It does not need (or
+see) a running API server; the prototype it produces persists on GitHub.
+
 Usage:
-    python -m scripts.e2e --channel C0123456789        # seeded conversation
-    python -m scripts.e2e --run <uuid>                 # check a finished run
+    python -m scripts.e2e --channel C0123456789
 """
 
 from __future__ import annotations
@@ -31,11 +34,11 @@ from dataclasses import dataclass
 import httpx
 
 from app.config import settings
-from app.db import SessionLocal
 from app.mermaid import check, describe
-from app.models import ArtifactKind, RunStatus, StageKind, StageStatus
+from app.models import ArtifactKind, RunStatus, StageStatus
 from app.orchestrator import engine
 from app.schemas.design import ALLOWED_HEADERS, DiagramKind
+from scripts.seed import seed_store
 
 GREEN, RED, YELLOW, DIM, RESET = "\033[32m", "\033[31m", "\033[33m", "\033[2m", "\033[0m"
 
@@ -58,42 +61,43 @@ class Check:
 
 
 async def drive(channel_id: str) -> uuid.UUID:
-    """Run the pipeline end to end, approving the plan without a human."""
-    async with SessionLocal() as session:
-        run = await engine.create_run(
-            session, title="End-to-end acceptance", slack_channel_id=channel_id, started_by="e2e"
-        )
-        run_id = run.id
-        print(f"{DIM}run {run_id}{RESET}")
+    """Run the pipeline end to end, approving each stage without a human."""
+    seed_store(channel_id)
+    run = await engine.create_run(
+        title="End-to-end acceptance", slack_channel_id=channel_id, started_by="e2e"
+    )
+    run_id = run.id
+    print(f"{DIM}run {run_id}{RESET}")
 
-        async def announce(_run, stage):
-            print(f"  {stage.kind:<10} {stage.status:<18} {stage.duration_seconds or 0:.1f}s")
+    async def announce(_run, stage):
+        print(f"  {stage.kind:<10} {stage.status:<18} {stage.duration_seconds or 0:.1f}s")
 
-        run = await engine.advance(session, run_id, on_stage=announce)
+    run = await engine.advance(run_id, on_stage=announce)
 
-        plan = next(s for s in run.stages if s.kind == StageKind.PLAN)
-        if plan.status == StageStatus.AWAITING_APPROVAL:
-            print(f"{YELLOW}  approving the plan automatically{RESET}")
-            run = await engine.approve(session, run_id, StageKind.PLAN, on_stage=announce)
+    while True:
+        waiting = next((s for s in run.stages if s.status == StageStatus.AWAITING_APPROVAL), None)
+        if waiting is None:
+            break
+        print(f"{YELLOW}  approving {waiting.kind} automatically{RESET}")
+        run = await engine.approve(run_id, waiting.kind, on_stage=announce)
 
     return run_id
 
 
 async def verify(run_id: uuid.UUID) -> list[Check]:
-    async with SessionLocal() as session:
-        run = await engine.load_run(session, run_id)
-        if run is None:
-            return [Check("Run exists", False, f"no run with id {run_id}")]
+    run = await engine.load_run(run_id)
+    if run is None:
+        return [Check("Run exists", False, f"no run with id {run_id}")]
 
-        artifacts = {kind: [a for a in run.artifacts if a.kind == kind] for kind in ArtifactKind}
-        checks = [
-            _check_stages(run),
-            _check_asana(run, artifacts[ArtifactKind.WBS]),
-            _check_diagrams(artifacts[ArtifactKind.DIAGRAM]),
-        ]
-        checks.append(await _check_github(run))
-        checks.append(await _check_prototype(run))
-        return checks
+    artifacts = {kind: [a for a in run.artifacts if a.kind == kind] for kind in ArtifactKind}
+    checks = [
+        _check_stages(run),
+        _check_clickup(run, artifacts[ArtifactKind.WBS]),
+        _check_diagrams(artifacts[ArtifactKind.DIAGRAM]),
+    ]
+    checks.append(await _check_github(run))
+    checks.append(await _check_prototype(run))
+    return checks
 
 
 def _check_stages(run) -> Check:
@@ -116,31 +120,31 @@ def _check_stages(run) -> Check:
     )
 
 
-def _check_asana(run, wbs_artifacts) -> Check:
-    if not settings.asana_enabled:
+def _check_clickup(run, wbs_artifacts) -> Check:
+    if not settings.clickup_enabled:
         tasks = (wbs_artifacts[-1].data or {}).get("tasks", []) if wbs_artifacts else []
         dependencies = sum(len(task.get("depends_on", [])) for task in tasks)
         return Check(
-            "Asana project with dependencies",
+            "ClickUp project with dependencies",
             True,
-            f"ASANA_ENABLED is false — {len(tasks)} tasks and {dependencies} dependencies "
+            f"CLICKUP_ENABLED is false — {len(tasks)} tasks and {dependencies} dependencies "
             "were built and stored, but not published",
             skipped=True,
         )
-    if not run.asana_project_url or not wbs_artifacts:
-        return Check("Asana project with dependencies", False, "no Asana project was created")
+    if not run.clickup_url or not wbs_artifacts:
+        return Check("ClickUp project with dependencies", False, "no ClickUp project was created")
     tasks = (wbs_artifacts[-1].data or {}).get("tasks", [])
     dependencies = sum(len(task.get("depends_on", [])) for task in tasks)
     if dependencies == 0:
         return Check(
-            "Asana project with dependencies",
+            "ClickUp project with dependencies",
             False,
-            f"{len(tasks)} tasks but no dependency links — check the workspace tier",
+            f"{len(tasks)} tasks but no dependency links — check the Dependencies ClickApp",
         )
     return Check(
-        "Asana project with dependencies",
+        "ClickUp project with dependencies",
         True,
-        f"{len(tasks)} tasks, {dependencies} dependency links — {run.asana_project_url}",
+        f"{len(tasks)} tasks, {dependencies} dependency links — {run.clickup_url}",
     )
 
 
@@ -212,7 +216,7 @@ async def _check_prototype(run) -> Check:
 
 
 async def main_async(args) -> int:
-    run_id = uuid.UUID(args.run) if args.run else await drive(args.channel)
+    run_id = await drive(args.channel)
 
     print("\nAcceptance checks")
     checks = await verify(run_id)
@@ -237,9 +241,9 @@ async def main_async(args) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    group = parser.add_mutually_exclusive_group(required=True)
-    group.add_argument("--channel", help="Slack channel to read the conversation from")
-    group.add_argument("--run", help="verify an existing run instead of starting one")
+    parser.add_argument(
+        "--channel", required=True, help="Slack channel id to attribute the seeded run to"
+    )
     parser.add_argument("--json", action="store_true", help="also print the results as JSON")
     args = parser.parse_args()
     return asyncio.run(main_async(args))

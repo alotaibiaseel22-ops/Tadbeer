@@ -1,7 +1,7 @@
 """DONE — close the run with a recap of everything it produced.
 
-Deliberately does not call the model. Every fact in the recap is already in the
-database, and a generated summary could contradict the artifacts it summarises —
+Deliberately does not call the model. Every fact in the recap is already on the
+run, and a generated summary could contradict the artifacts it summarises —
 the one place in the pipeline where an LLM would subtract reliability rather
 than add capability. It also means a run always finishes, even with the
 free-tier quota exhausted.
@@ -39,7 +39,7 @@ class DoneStage:
                 "screens": len(prototype.get("screens", [])),
             },
             "links": {
-                "asana": run.asana_project_url,
+                "clickup": run.clickup_url,
                 "github": run.github_repo_url,
                 "prototype": run.vercel_url,
             },

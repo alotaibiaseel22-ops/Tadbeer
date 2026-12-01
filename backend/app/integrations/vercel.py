@@ -91,18 +91,40 @@ class VercelClient:
                     f"Vercel accepted the deployment but returned no URL: {deployment}"
                 )
 
-            state = await self._await_ready(client, deployment_id)
+            final = await self._await_ready(client, deployment_id)
+            state = final.get("readyState") or final.get("status")
+            if state != READY:
+                raise StageFailed(
+                    f"The Vercel deployment finished in state {state}. "
+                    f"The build log is at https://{url}/_logs"
+                )
+            await self._make_public(client, deployment.get("projectId") or name)
 
-        if state != READY:
-            raise StageFailed(
-                f"The Vercel deployment finished in state {state}. "
-                f"The build log is at https://{url}/_logs"
+        live = _public_url(final, fallback=url)
+        log.info("deployed %s", live)
+        return live
+
+    async def _make_public(self, client: httpx.AsyncClient, project: str) -> None:
+        """Switch off Deployment Protection, which new projects get by default.
+
+        With it on, every per-deployment URL answers with a Vercel login page,
+        and a prototype nobody can open without a Vercel account is not a
+        prototype. Best effort: the production alias is public regardless.
+        """
+        try:
+            await request_json(
+                client,
+                "PATCH",
+                f"{API}/v9/projects/{project}",
+                service="Vercel",
+                json={"ssoProtection": None},
+                params=self._params(),
             )
-        log.info("deployed %s", url)
-        return f"https://{url}"
+        except StageFailed as exc:
+            log.warning("could not turn off Vercel deployment protection: %s", exc)
 
-    async def _await_ready(self, client: httpx.AsyncClient, deployment_id: str) -> str:
-        """Poll until the deployment reaches a terminal state."""
+    async def _await_ready(self, client: httpx.AsyncClient, deployment_id: str) -> dict:
+        """Poll until the deployment reaches a terminal state; return its final record."""
         waited = 0.0
         while waited < POLL_TIMEOUT_SECONDS:
             body = await request_json(
@@ -114,7 +136,7 @@ class VercelClient:
             )
             state = body.get("readyState") or body.get("status") or ""
             if state in TERMINAL:
-                return state
+                return body
             await asyncio.sleep(POLL_INTERVAL_SECONDS)
             waited += POLL_INTERVAL_SECONDS
 
@@ -122,3 +144,13 @@ class VercelClient:
             f"The Vercel deployment was still {state or 'pending'} after "
             f"{POLL_TIMEOUT_SECONDS} seconds; giving up rather than hanging the run."
         )
+
+
+def _public_url(deployment: dict, *, fallback: str) -> str:
+    """The production alias (``<project>.vercel.app``) if Vercel assigned one.
+
+    The per-deployment URL carries a hash and the team slug, and sits behind
+    Deployment Protection by default; the shortest alias is the public one.
+    """
+    aliases = [a for a in deployment.get("alias") or [] if isinstance(a, str)]
+    return f"https://{min(aliases, key=len) if aliases else fallback}"

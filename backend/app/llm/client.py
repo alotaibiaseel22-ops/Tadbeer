@@ -1,15 +1,17 @@
-"""Gemini client.
+"""OpenAI client.
 
 Every pipeline stage is a single call through :func:`generate_structured`: a
 system prompt, a user prompt, and a Pydantic model describing the expected
-output. Generation is constrained to that model's schema, so a stage receives a
-validated object rather than prose it has to parse. This is the main reason the
-pipeline is debuggable — a stage either produces a valid artifact or raises.
+output. Generation uses OpenAI's strict structured outputs, constrained to that
+model's schema, so a stage receives a validated object rather than prose it has
+to parse. This is the main reason the pipeline is debuggable — a stage either
+produces a valid artifact or raises.
 
-Two things here exist because of the free tier. Requests are retried with
-exponential backoff on 429 and 5xx, because free-tier quota is per-minute and a
-six-stage run can trip it. And the thinking level is configurable per call, so
-cheap stages don't burn reasoning tokens that count against the same quota.
+Calls go to ``/chat/completions`` over plain httpx rather than the SDK, so any
+OpenAI-compatible endpoint works via ``OPENAI_BASE_URL``. Rate limits (429) and
+server errors are retried with exponential backoff, because rate limits are
+per minute and a six-stage run can trip them. A bad key, a missing model, or an
+account with no credit is not retried: waiting cannot fix those.
 """
 
 from __future__ import annotations
@@ -21,7 +23,7 @@ import random
 import time
 from dataclasses import dataclass
 
-from google import genai
+import httpx
 from pydantic import BaseModel, ValidationError
 
 from app import audit
@@ -30,59 +32,7 @@ from app.llm.schema import to_response_format
 
 log = logging.getLogger(__name__)
 
-#: Effort names used across the app, mapped to Gemini thinking levels.
-THINKING_LEVELS = {
-    "low": "LOW",
-    "medium": "MEDIUM",
-    "high": "HIGH",
-    "xhigh": "HIGH",
-    "max": "HIGH",
-    "minimal": "MINIMAL",
-}
-
-_RETRY_STATUSES = {429, 500, 502, 503, 504}
-
-
-def _is_transient(exc: Exception) -> bool:
-    """Whether this failure is worth trying again.
-
-    An error with no HTTP status never reached the service — the connection
-    dropped, or timed out. Those are the most retryable failures there are, and
-    treating them as fatal is what made a run die on "Server disconnected
-    without sending a response". Everything the API itself rejects arrives with
-    a status: a bad key is 401, an exhausted quota is 429.
-    """
-    status = _status_of(exc)
-    return status is None or status in _RETRY_STATUSES
-
-
-def _api_error_types() -> tuple[type[Exception], ...]:
-    """The exception classes the Interactions API actually raises.
-
-    Deliberately defensive. The Interactions API raises from an internal module
-    whose errors are *not* subclasses of the public ``google.genai.errors``
-    hierarchy, so catching only the public one silently disables every retry
-    below — quota failures would propagate raw on the first 429. Both are
-    collected, and the private one is optional so an SDK reshuffle degrades to
-    "no retries" rather than an ImportError at startup.
-    """
-    types: list[type[Exception]] = []
-    try:
-        from google.genai._gaos.lib.compat_errors import APIError as _InternalAPIError
-
-        types.append(_InternalAPIError)
-    except ImportError:  # pragma: no cover - depends on SDK internals
-        log.warning("google-genai internal error types not found; retries may not fire")
-    try:
-        from google.genai.errors import APIError as _PublicAPIError
-
-        types.append(_PublicAPIError)
-    except ImportError:  # pragma: no cover
-        pass
-    return tuple(types) or (Exception,)
-
-
-API_ERRORS = _api_error_types()
+_RETRY_STATUSES = {408, 429, 500, 502, 503, 504}
 
 
 class LLMError(RuntimeError):
@@ -94,7 +44,7 @@ class LLMOutputError(LLMError):
 
 
 class LLMQuotaError(LLMError):
-    """Free-tier quota is exhausted and retrying did not help."""
+    """Rate limit or credit exhausted, and retrying did not help."""
 
 
 @dataclass
@@ -108,32 +58,47 @@ class LLMResult[TModel: BaseModel]:
     duration_ms: int
 
 
-_client: genai.Client | None = None
+@dataclass
+class Completion:
+    text: str
+    input_tokens: int
+    output_tokens: int
+    thought_tokens: int
 
 
-def get_client() -> genai.Client:
+_client: httpx.AsyncClient | None = None
+
+
+def get_client() -> httpx.AsyncClient:
     global _client
     if _client is None:
-        if not settings.gemini_api_key:
+        if not settings.openai_api_key:
             raise LLMError(
-                "GEMINI_API_KEY is not set. Get a free key at "
-                "https://aistudio.google.com/apikey and put it in .env"
+                "OPENAI_API_KEY is not set. Create a key at "
+                "https://platform.openai.com/api-keys and put it in .env"
             )
-        _client = genai.Client(api_key=settings.gemini_api_key)
+        _client = httpx.AsyncClient(
+            base_url=settings.openai_base_url,
+            timeout=httpx.Timeout(180.0, connect=15.0),
+            headers={
+                "Authorization": f"Bearer {settings.openai_api_key}",
+                "Content-Type": "application/json",
+            },
+        )
     return _client
 
 
-def _thinking_level(effort: str) -> str:
-    return THINKING_LEVELS.get(effort.lower(), "HIGH")
-
-
-def _status_of(exc: Exception) -> int | None:
-    """HTTP status from an SDK error, whichever hierarchy it came from."""
-    for attr in ("status_code", "code"):
-        value = getattr(exc, attr, None)
-        if isinstance(value, int):
-            return value
-    return None
+def _error_info(response: httpx.Response) -> tuple[str, str | None]:
+    """The API's own error message and code, for a failure the user will read."""
+    try:
+        error = response.json().get("error")
+    except (ValueError, AttributeError):
+        error = None
+    if isinstance(error, dict):
+        return str(error.get("message") or error)[:300], error.get("code")
+    if error:
+        return str(error)[:300], None
+    return response.text[:300] or f"HTTP {response.status_code}", None
 
 
 async def _create(
@@ -142,79 +107,103 @@ async def _create(
     system: str,
     user: str,
     max_output_tokens: int,
-    effort: str,
     response_format: dict | None,
-) -> tuple[object, int]:
-    """One API call, with backoff on quota and transient server errors."""
-    generation_config: dict = {
-        "max_output_tokens": max_output_tokens,
-        "thinking_config": {"thinking_level": _thinking_level(effort)},
-    }
-
-    kwargs: dict = {
+) -> tuple[Completion, int]:
+    """One API call, with backoff on rate limits and transient server errors."""
+    payload: dict = {
         "model": model,
-        "system_instruction": system,
-        "input": user,
-        "generation_config": generation_config,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
+        # A stage's budget can exceed what the model allows; the API rejects
+        # that outright (400) rather than clamping, so clamp here.
+        "max_completion_tokens": min(max_output_tokens, settings.llm_max_output_tokens),
     }
     if response_format is not None:
-        kwargs["response_format"] = response_format
+        payload["response_format"] = response_format
 
     started = time.perf_counter()
-    last_exc: Exception | None = None
+    body: dict | None = None
 
     for attempt in range(settings.llm_max_retries + 1):
+        status: int | None = None
+        code: str | None = None
         try:
-            interaction = await get_client().aio.interactions.create(**kwargs)
-            break
-        except API_ERRORS as exc:
-            status = _status_of(exc)
-            if not _is_transient(exc) or attempt == settings.llm_max_retries:
-                if status == 429:
-                    raise LLMQuotaError(
-                        "Gemini free-tier quota exhausted. Wait for the per-minute "
-                        "window to reset, or set LLM_MODEL to a lighter model."
-                    ) from exc
-                raise
-            last_exc = exc
-            # Full jitter: spreads retries out instead of synchronising them.
-            delay = random.uniform(0, min(2**attempt, 30))
-            log.warning(
-                "Gemini call failed (%s), retrying in %.1fs (attempt %d/%d)",
-                status or type(exc).__name__,
-                delay,
-                attempt + 1,
-                settings.llm_max_retries,
+            response = await get_client().post("/chat/completions", json=payload)
+            status = response.status_code
+            if status < 400:
+                try:
+                    body = response.json()
+                except ValueError as exc:
+                    raise LLMError(f"OpenAI returned a non-JSON response: {exc}") from exc
+                break
+            detail, code = _error_info(response)
+        except httpx.TransportError as exc:
+            # Never reached the service: the most retryable failure there is.
+            detail = f"{type(exc).__name__}: {exc}"
+
+        if status in (401, 403):
+            raise LLMError(f"OpenAI rejected the API key ({detail}). Check OPENAI_API_KEY.")
+        if status == 402 or code == "insufficient_quota":
+            raise LLMQuotaError(
+                f"OpenAI reports no quota or credit left ({detail}). "
+                "Add billing at https://platform.openai.com/settings/organization/billing."
             )
-            await asyncio.sleep(delay)
-    else:  # pragma: no cover - the loop always breaks or raises
-        raise LLMError(f"Gemini call failed after retries: {last_exc}")
+        if status == 404:
+            raise LLMError(f"OpenAI cannot serve model {model!r} ({detail}). Check LLM_MODEL.")
+
+        transient = status is None or status in _RETRY_STATUSES
+        if not transient or attempt == settings.llm_max_retries:
+            if status == 429:
+                raise LLMQuotaError(
+                    f"OpenAI rate limit reached and retries did not help ({detail}). "
+                    "Wait a minute, or set LLM_MODEL to a different model."
+                )
+            raise LLMError(f"OpenAI call failed ({status or 'network'}): {detail}")
+
+        # Full jitter: spreads retries out instead of synchronising them.
+        delay = random.uniform(0, min(2**attempt, 30))
+        log.warning(
+            "OpenAI call failed (%s), retrying in %.1fs (attempt %d/%d)",
+            status or "network",
+            delay,
+            attempt + 1,
+            settings.llm_max_retries,
+        )
+        await asyncio.sleep(delay)
+
+    if body is None:  # pragma: no cover - the loop always breaks or raises
+        raise LLMError("OpenAI call failed after retries")
 
     duration_ms = int((time.perf_counter() - started) * 1000)
 
-    if getattr(interaction, "errors", None):
-        detail = "; ".join(str(e) for e in interaction.errors)
-        raise LLMError(f"Gemini reported errors on the interaction: {detail}")
+    choices = body.get("choices") or []
+    if not choices:
+        raise LLMError(f"OpenAI returned no choices: {body.get('error') or body}")
 
-    text = interaction.output_text or ""
+    choice = choices[0]
+    message = choice.get("message") or {}
+    if message.get("refusal"):
+        raise LLMOutputError(f"The model refused the request: {message['refusal']}")
+
+    text = message.get("content") or ""
     if not text.strip():
         raise LLMOutputError(
-            f"Gemini returned no text (status={getattr(interaction, 'status', None)}). "
-            "This usually means max_output_tokens was too small for the thinking "
-            "budget plus the answer."
+            f"The model returned no text (finish_reason={choice.get('finish_reason')}). "
+            "This usually means max_output_tokens was too small for the answer."
         )
 
-    return interaction, duration_ms
-
-
-def _usage(interaction) -> tuple[int, int, int]:
-    usage = getattr(interaction, "usage", None)
-    if usage is None:
-        return 0, 0, 0
+    usage = body.get("usage") or {}
+    details = usage.get("completion_tokens_details") or {}
     return (
-        usage.total_input_tokens or 0,
-        usage.total_output_tokens or 0,
-        usage.total_thought_tokens or 0,
+        Completion(
+            text=text,
+            input_tokens=usage.get("prompt_tokens") or 0,
+            output_tokens=usage.get("completion_tokens") or 0,
+            thought_tokens=details.get("reasoning_tokens") or 0,
+        ),
+        duration_ms,
     )
 
 
@@ -225,33 +214,30 @@ async def generate_structured[TModel: BaseModel](
     user: str,
     max_output_tokens: int = 16_000,
     model: str | None = None,
-    effort: str | None = None,
     repair_attempts: int = 1,
 ) -> LLMResult[TModel]:
     """Run one schema-constrained generation and return the validated object.
 
     ``output_model`` doubles as the contract and the validator: it is converted
-    to a schema generation is constrained to, then used to validate what comes
-    back. If validation still fails — on a constraint the API cannot enforce,
-    such as a value range — the model is asked to repair its own output.
+    to a strict schema generation is constrained to, then used to validate what
+    comes back. If validation still fails — on a constraint strict mode cannot
+    express, such as a value range — the model is asked to repair its output.
     """
     model = model or settings.llm_model
-    effort = effort or settings.llm_effort
     response_format = to_response_format(output_model)
 
     prompt = user
     last_error: Exception | None = None
 
     for attempt in range(repair_attempts + 1):
-        interaction, duration_ms = await _create(
+        completion, duration_ms = await _create(
             model=model,
             system=system,
             user=prompt,
             max_output_tokens=max_output_tokens,
-            effort=effort,
             response_format=response_format,
         )
-        text = interaction.output_text or ""
+        text = completion.text
 
         try:
             data = output_model.model_validate_json(text)
@@ -273,23 +259,22 @@ async def generate_structured[TModel: BaseModel](
             )
             continue
 
-        input_tokens, output_tokens, thought_tokens = _usage(interaction)
         audit.record_llm(
             model=model,
             ok=True,
             duration_ms=duration_ms,
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            thought_tokens=thought_tokens,
+            input_tokens=completion.input_tokens,
+            output_tokens=completion.output_tokens,
+            thought_tokens=completion.thought_tokens,
             output_model=output_model.__name__,
         )
         return LLMResult(
             data=data,
             raw_text=text,
             model=model,
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            thought_tokens=thought_tokens,
+            input_tokens=completion.input_tokens,
+            output_tokens=completion.output_tokens,
+            thought_tokens=completion.thought_tokens,
             duration_ms=duration_ms,
         )
 
@@ -304,40 +289,6 @@ async def generate_structured[TModel: BaseModel](
         f"{output_model.__name__} output failed validation after "
         f"{repair_attempts + 1} attempts: {last_error}"
     ) from last_error
-
-
-async def generate_text(
-    *,
-    system: str,
-    user: str,
-    max_output_tokens: int = 4_000,
-    model: str | None = None,
-    effort: str | None = None,
-) -> LLMResult[BaseModel]:
-    """Unconstrained generation, for prose destined straight for a human."""
-
-    class _Text(BaseModel):
-        text: str
-
-    interaction, duration_ms = await _create(
-        model=model or settings.llm_model,
-        system=system,
-        user=user,
-        max_output_tokens=max_output_tokens,
-        effort=effort or settings.llm_effort,
-        response_format=None,
-    )
-    text = interaction.output_text or ""
-    input_tokens, output_tokens, thought_tokens = _usage(interaction)
-    return LLMResult(
-        data=_Text(text=text),
-        raw_text=text,
-        model=model or settings.llm_model,
-        input_tokens=input_tokens,
-        output_tokens=output_tokens,
-        thought_tokens=thought_tokens,
-        duration_ms=duration_ms,
-    )
 
 
 def pretty(data: BaseModel) -> str:

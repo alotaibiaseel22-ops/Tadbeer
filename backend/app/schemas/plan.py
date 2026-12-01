@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+from typing import Annotated
+
 from pydantic import BaseModel, Field
+
+from app.schemas.common import clamped
 
 
 class PlanPhase(BaseModel):
     name: str = Field(description="Short phase name, such as Discovery or Implementation")
     objective: str = Field(description="Outcome this phase must achieve")
     deliverables: list[str] = Field(description="Concrete outputs of this phase")
-    estimated_duration_days: int = Field(
+    estimated_duration_days: Annotated[int, clamped(1, 365)] = Field(
         ge=1, le=365, description="Realistic elapsed working days for this phase"
     )
 
@@ -42,6 +46,6 @@ class ProjectPlan(BaseModel):
     open_questions: list[str] = Field(
         description="Unresolved questions that could materially change scope, cost, or delivery"
     )
-    estimated_total_days: int = Field(
+    estimated_total_days: Annotated[int, clamped(1, 730)] = Field(
         ge=1, le=730, description="Total estimated elapsed working days across the plan"
     )

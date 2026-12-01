@@ -1,9 +1,9 @@
-"""WBS — derive a dependency-aware task graph and publish it to Asana.
+"""WBS — derive a dependency-aware task graph and publish it to ClickUp.
 
-Publishing can be turned off with ``ASANA_ENABLED=false``. The work breakdown
-is the artifact; Asana is where it gets *shown*. Losing access to the second —
-a workspace that has not arrived yet, or a free tier that cannot link
-dependencies — should not cost the first, and the dashboard renders the task
+Publishing can be turned off with ``CLICKUP_ENABLED=false``. The work breakdown
+is the artifact; ClickUp is where it gets *shown*. Losing access to the second —
+a workspace that has not arrived yet, or a Space with dependencies switched
+off — should not cost the first, and the dashboard renders the task
 graph with its dependencies either way.
 
 Opt-out rather than automatic: a missing token with publishing still enabled is
@@ -16,9 +16,10 @@ from __future__ import annotations
 import json
 import logging
 
+from app import projects
 from app.config import settings
-from app.integrations.asana import AsanaClient
-from app.llm.client import generate_structured
+from app.integrations.clickup import ClickUpClient
+from app.llm.crew import WBS_SPECIALIST, run_agent
 from app.models import ArtifactKind, StageKind
 from app.orchestrator.base import (
     ProducedArtifact,
@@ -26,7 +27,9 @@ from app.orchestrator.base import (
     StageFailed,
     StageResult,
     artifact_data,
+    revision_context,
 )
+from app.orchestrator.stages.monitor import snapshot_task
 from app.schemas.wbs import WorkBreakdownStructure
 
 log = logging.getLogger(__name__)
@@ -35,6 +38,18 @@ SYSTEM = """You are a delivery manager creating a work-breakdown structure from 
 Return a feasible flat task graph. Each task must have a unique stable id. Dependencies may only
 refer to earlier task ids; never create cycles. Keep this FYP-sized and practical to deliver."""
 
+FEEDBACK_TEMPLATE = """\
+
+The project manager reviewed the previous work breakdown and asked for changes:
+
+<feedback>
+{feedback}
+</feedback>
+
+Revise the work breakdown accordingly. Task ids, dependencies and the rules
+above still apply.
+"""
+
 
 class WbsStage:
     kind = StageKind.WBS
@@ -42,15 +57,21 @@ class WbsStage:
     async def run(self, ctx: StageContext) -> StageResult:
         plan = artifact_data(ctx.run, ArtifactKind.PLAN)
         requirements = artifact_data(ctx.run, ArtifactKind.REQUIREMENTS)
-        result = await generate_structured(
+        prompt = (
+            "Approved plan:\n"
+            + json.dumps(plan, indent=2)
+            + "\n\nValidated requirements:\n"
+            + json.dumps(requirements, indent=2)
+        )
+        if ctx.feedback:
+            prompt += revision_context(ctx.run, ArtifactKind.WBS)
+            prompt += FEEDBACK_TEMPLATE.format(feedback=ctx.feedback)
+
+        result = await run_agent(
+            WBS_SPECIALIST,
             output_model=WorkBreakdownStructure,
             system=SYSTEM,
-            user=(
-                "Approved plan:\n"
-                + json.dumps(plan, indent=2)
-                + "\n\nValidated requirements:\n"
-                + json.dumps(requirements, indent=2)
-            ),
+            user=prompt,
             max_output_tokens=16_000,
         )
         wbs = result.data
@@ -59,17 +80,42 @@ class WbsStage:
         dependencies = sum(len(task.depends_on) for task in wbs.tasks)
         run_updates: dict[str, object] = {}
 
-        if settings.asana_enabled:
-            project_gid, project_url = await AsanaClient().publish(ctx.run.title, wbs)
-            run_updates = {"asana_project_gid": project_gid, "asana_project_url": project_url}
-            summary = f"Published {len(wbs.tasks)} tasks to Asana"
+        if settings.clickup_enabled:
+            clickup = ClickUpClient()
+            project = projects.for_run(ctx.run)
+            if project is not None:
+                # The project's own list, chosen when the project was created.
+                list_id = project.clickup_list_id
+                url, preexisting = await clickup.publish_to_list(list_id, wbs)
+                folder_id = None
+                baseline = await _read_back(clickup, list_id=list_id, skip=set(preexisting))
+            else:
+                # A channel with no project: a new folder, one list per phase.
+                list_id, preexisting = None, []
+                folder_id, url = await clickup.publish(ctx.run.title, wbs)
+                baseline = await _read_back(clickup, folder_id=folder_id)
+            run_updates = {
+                "clickup_folder_id": folder_id,
+                "clickup_list_id": list_id,
+                "clickup_preexisting": preexisting,
+                "clickup_url": url,
+                "clickup_tasks": clickup.published,
+                # Edits made in ClickUp later are measured against this.
+                "clickup_baseline": baseline,
+                "clickup_snapshot": baseline,
+                # A re-published WBS is a new plan: start monitoring it afresh.
+                "deviations": [],
+                "last_monitored_at": None,
+                "monitor_error": None,
+            }
+            summary = f"Published {len(wbs.tasks)} tasks to ClickUp"
         else:
-            # The work breakdown is the artifact; Asana is where it gets shown.
+            # The work breakdown is the artifact; ClickUp is where it gets shown.
             # Losing the second must not cost the first.
-            log.info("ASANA_ENABLED is false; keeping the WBS without publishing it")
+            log.info("CLICKUP_ENABLED is false; keeping the WBS without publishing it")
             summary = (
                 f"{len(wbs.tasks)} tasks with {dependencies} dependencies "
-                "(Asana publishing is turned off)"
+                "(ClickUp publishing is turned off)"
             )
 
         return StageResult(
@@ -99,3 +145,25 @@ class WbsStage:
                     retryable=False,
                 )
             seen.add(task.id)
+
+
+async def _read_back(
+    clickup: ClickUpClient,
+    *,
+    folder_id: str | None = None,
+    list_id: str | None = None,
+    skip: set[str] | None = None,
+) -> dict[str, dict]:
+    """The published tasks as ClickUp now holds them, or {} if that read fails.
+
+    Best effort: the publish itself succeeded, and the monitor takes the
+    baseline on its first check instead. ``skip`` leaves out tasks that were in
+    the list before publishing.
+    """
+    try:
+        tasks = await clickup.fetch_tasks(folder_id, list_id=list_id)
+    except Exception as exc:  # noqa: BLE001 - must not fail a successful publish
+        log.warning("could not read back the published ClickUp tasks: %s", exc)
+        return {}
+    skip = skip or set()
+    return {task_id: snapshot_task(task) for task_id, task in tasks.items() if task_id not in skip}

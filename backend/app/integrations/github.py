@@ -6,12 +6,15 @@ instead of one commit per file, and more importantly it produces a **single
 commit** containing the whole prototype, which is what the history should show:
 one generation, one commit.
 
-The repository is created empty and the first commit has no parent, so there is
-no README to merge against and no default-branch race.
+The repository is created with GitHub's initial commit (``auto_init``) because
+the Git Data API refuses to write blobs into a repository with no commits at all
+(409 "Git Repository is empty"). The prototype commit is then built on top of
+it with a full tree, so it replaces that placeholder README entirely.
 """
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import logging
 import re
@@ -65,8 +68,10 @@ class GitHubClient:
         async with httpx.AsyncClient(headers=self._headers(), timeout=60) as client:
             repo = await self._create_repo(client, repo_name, description)
             name, html_url = repo["name"], repo["html_url"]
+            branch = repo.get("default_branch") or BRANCH
 
             base = f"{API}/repos/{self.owner}/{name}"
+            head = await self._initial_commit(client, base, branch)
             tree = []
             for path, contents in files.items():
                 blob = await request_json(
@@ -89,18 +94,146 @@ class GitHubClient:
                 "POST",
                 f"{base}/git/commits",
                 service="GitHub",
-                json={"message": message, "tree": created_tree["sha"], "parents": []},
+                json={"message": message, "tree": created_tree["sha"], "parents": [head]},
             )
             await request_json(
                 client,
-                "POST",
-                f"{base}/git/refs",
+                "PATCH",
+                f"{base}/git/refs/heads/{branch}",
                 service="GitHub",
-                json={"ref": f"refs/heads/{BRANCH}", "sha": commit["sha"]},
+                json={"sha": commit["sha"]},
             )
 
         log.info("committed %d files to %s", len(files), html_url)
         return name, html_url
+
+    async def publish_to_repo(
+        self, *, repo: str, files: dict[str, str], message: str, folder: str = "prototype"
+    ) -> tuple[str, str]:
+        """Commit ``files`` under ``folder/`` in an existing repo, the project's own.
+
+        Unlike :meth:`publish`, the commit is built on the repository's current
+        tree, so everything already in it is kept; only ``folder/`` is
+        replaced. Returns (repo name, link to the folder).
+        """
+        async with httpx.AsyncClient(headers=self._headers(), timeout=60) as client:
+            base = f"{API}/repos/{repo}"
+            try:
+                info = await request_json(client, "GET", base, service="GitHub")
+            except StageFailed as exc:
+                raise StageFailed(
+                    f"GitHub could not open the project's repository {repo} ({exc}). Check "
+                    "that it exists and that GITHUB_TOKEN has Contents: Read and write on it.",
+                    retryable=False,
+                ) from exc
+            branch = info.get("default_branch") or BRANCH
+            head = await self._head_or_init(client, base, branch)
+            parent = await request_json(
+                client, "GET", f"{base}/git/commits/{head}", service="GitHub"
+            )
+
+            # Remove what an earlier generation left in the folder, then add the new files.
+            old = await request_json(
+                client,
+                "GET",
+                f"{base}/git/trees/{parent['tree']['sha']}",
+                service="GitHub",
+                params={"recursive": "1"},
+            )
+            prefix = f"{folder}/"
+            new_paths = {f"{prefix}{path}" for path in files}
+            tree: list[dict] = [
+                {"path": item["path"], "mode": item["mode"], "type": "blob", "sha": None}
+                for item in old.get("tree", [])
+                if item.get("type") == "blob"
+                and item["path"].startswith(prefix)
+                and item["path"] not in new_paths
+            ]
+            for path, contents in files.items():
+                blob = await request_json(
+                    client,
+                    "POST",
+                    f"{base}/git/blobs",
+                    service="GitHub",
+                    json={
+                        "content": base64.b64encode(contents.encode()).decode(),
+                        "encoding": "base64",
+                    },
+                )
+                tree.append(
+                    {
+                        "path": f"{prefix}{path}",
+                        "mode": BLOB_MODE,
+                        "type": "blob",
+                        "sha": blob["sha"],
+                    }
+                )
+
+            created_tree = await request_json(
+                client,
+                "POST",
+                f"{base}/git/trees",
+                service="GitHub",
+                json={"base_tree": parent["tree"]["sha"], "tree": tree},
+            )
+            commit = await request_json(
+                client,
+                "POST",
+                f"{base}/git/commits",
+                service="GitHub",
+                json={"message": message, "tree": created_tree["sha"], "parents": [head]},
+            )
+            await request_json(
+                client,
+                "PATCH",
+                f"{base}/git/refs/heads/{branch}",
+                service="GitHub",
+                json={"sha": commit["sha"]},
+            )
+
+        url = f"{info['html_url']}/tree/{branch}/{folder}"
+        log.info("committed %d files to %s", len(files), url)
+        return info["name"], url
+
+    async def _head_or_init(self, client: httpx.AsyncClient, base: str, branch: str) -> str:
+        """The branch's head commit. An empty repository gets a first commit, a README.
+
+        The Git Data API cannot write into a repository with no commits (409),
+        but the Contents API can, so it makes the first one.
+        """
+        response = await client.get(f"{base}/git/ref/heads/{branch}")
+        if response.status_code == 200:
+            return response.json()["object"]["sha"]
+        if response.status_code not in (404, 409):
+            raise StageFailed(f"GitHub answered {response.status_code} reading {branch}.")
+        await request_json(
+            client,
+            "PUT",
+            f"{base}/contents/README.md",
+            service="GitHub",
+            json={
+                "message": "Initial commit",
+                "content": base64.b64encode(b"# Project repository\n").decode(),
+                "branch": branch,
+            },
+        )
+        return await self._initial_commit(client, base, branch)
+
+    async def _initial_commit(self, client: httpx.AsyncClient, base: str, branch: str) -> str:
+        """The sha of the auto_init commit.
+
+        GitHub creates it asynchronously, so for a moment after the repository
+        exists the branch can still be missing. Wait briefly rather than fail.
+        """
+        for attempt in range(6):
+            response = await client.get(f"{base}/git/ref/heads/{branch}")
+            if response.status_code == 200:
+                return response.json()["object"]["sha"]
+            await asyncio.sleep(1 + attempt)
+        raise StageFailed(
+            f"GitHub created the repository but its {branch} branch never appeared "
+            f"(last status {response.status_code}). Re-run the PROTOTYPE stage."
+        )
 
     async def _create_repo(self, client: httpx.AsyncClient, name: str, description: str) -> dict:
         """Create the repository, retrying once under a new name if it exists.
@@ -112,7 +245,8 @@ class GitHubClient:
             "name": name,
             "description": description[:350],
             "private": False,
-            "auto_init": False,
+            # The Git Data API cannot write into a repository with no commits.
+            "auto_init": True,
             "has_issues": False,
             "has_wiki": False,
         }
@@ -121,6 +255,15 @@ class GitHubClient:
                 client, "POST", f"{API}/user/repos", service="GitHub", json=payload
             )
         except StageFailed as exc:
+            if "not accessible by personal access token" in str(exc):
+                # GitHub's own wording does not say which setting is wrong.
+                raise StageFailed(
+                    "GitHub refused to create the prototype repository. The token "
+                    "needs Repository access: All repositories, and permissions "
+                    "Administration + Contents: Read and write. Edit it at "
+                    "https://github.com/settings/personal-access-tokens, then re-run.",
+                    retryable=False,
+                ) from exc
             if "already exists" not in str(exc):
                 raise
             payload["name"] = f"{name}-{uuid.uuid4().hex[:6]}"

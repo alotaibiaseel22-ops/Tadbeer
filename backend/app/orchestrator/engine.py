@@ -1,17 +1,18 @@
 """The pipeline engine.
 
 Walks a run through the six stages in order. The engine owns everything that is
-the same for every stage — timing, status transitions, persistence, retries,
+the same for every stage — timing, status transitions, recording, retries,
 approval gates — so a stage only has to produce its artifact.
 
-Two properties matter and both come from the same decision, that state lives in
-the database rather than in memory:
+State lives in the shared in-memory store (:mod:`app.store`), not in a
+database, so a process restart forgets every run. Within a process two
+properties still hold:
 
 * **Resumable.** :func:`advance` starts from the first stage that is not
-  complete, so a crash, a restart, or an exhausted free-tier quota costs the
-  current stage and nothing before it.
+  complete, so a failed stage or an exhausted free-tier quota costs the current
+  stage and nothing before it.
 * **Re-runnable.** Any single stage can be reset and run again with feedback,
-  because its inputs are artifacts on disk, not values held by a caller.
+  because its inputs are stored artifacts, not values held by a caller.
 """
 
 from __future__ import annotations
@@ -20,10 +21,6 @@ import logging
 import uuid
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
-
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
 
 from app import audit
 from app.models import (
@@ -43,13 +40,27 @@ from app.orchestrator.stages.ingest import IngestStage
 from app.orchestrator.stages.plan import PlanStage
 from app.orchestrator.stages.prototype import PrototypeStage
 from app.orchestrator.stages.wbs import WbsStage
+from app.store import store
 
 log = logging.getLogger(__name__)
 
-#: Which stages pause for a human decision in Slack before the pipeline goes on.
-#: PLAN is the one that always matters: everything downstream is derived from it,
-#: so it is the cheapest possible place to catch a misunderstanding.
-APPROVAL_GATES: set[StageKind] = {StageKind.PLAN}
+#: Which stages pause for a human decision before the pipeline goes on.
+#: The extracted requirements are not gated: they flow straight into the
+#: project plan, and approving the plan is approving the requirements it was
+#: built from. Every later output is gated, so nothing is built on top of work
+#: nobody has agreed to. DONE only summarises what was already approved.
+APPROVAL_GATES: set[StageKind] = {
+    StageKind.PLAN,
+    StageKind.WBS,
+    StageKind.DESIGN,
+    StageKind.PROTOTYPE,
+}
+
+#: Where each gate is decided. The project plan is the commitment the whole
+#: team discusses, so it is approved in the Slack channel where they talk; every
+#: other output is reviewed on the dashboard, where it can be read in full.
+SLACK_APPROVED: set[StageKind] = {StageKind.PLAN}
+DASHBOARD_APPROVED: set[StageKind] = APPROVAL_GATES - SLACK_APPROVED
 
 #: Every stage, in no particular order — STAGE_ORDER decides execution. The
 #: engine stops cleanly at a kind that is absent here rather than failing, which
@@ -69,53 +80,34 @@ def _now() -> datetime:
 
 
 async def create_run(
-    session: AsyncSession,
     *,
     title: str = "Untitled project",
     slack_channel_id: str | None = None,
     slack_thread_ts: str | None = None,
     started_by: str | None = None,
+    project_id: str | None = None,
 ) -> Run:
     """Create a run with all six stages pending."""
     run = Run(
         title=title,
+        project_id=project_id,
         status=RunStatus.PENDING,
         slack_channel_id=slack_channel_id,
         slack_thread_ts=slack_thread_ts,
         started_by=started_by,
     )
-    session.add(run)
-    await session.flush()
-
-    for position, kind in enumerate(STAGE_ORDER):
-        session.add(Stage(run_id=run.id, kind=kind, position=position))
-
-    await session.commit()
+    run.stages = [
+        Stage(run_id=run.id, kind=kind, position=position)
+        for position, kind in enumerate(STAGE_ORDER)
+    ]
+    store.add_run(run)
     log.info("created run %s (%s)", run.id, title)
-    # Reload eagerly: callers walk run.stages, and a lazy load would attempt
-    # synchronous IO from async context.
-    loaded = await load_run(session, run.id)
-    assert loaded is not None
-    return loaded
+    return run
 
 
-async def load_run(session: AsyncSession, run_id: uuid.UUID) -> Run | None:
-    """Load a run with its stages and artifacts, refreshed from the database.
-
-    ``populate_existing`` is what makes this authoritative rather than advisory.
-    Sessions are created with ``expire_on_commit=False`` — deliberately, so that
-    objects stay usable after a commit — but the cost is that a query returning
-    an instance already in the identity map leaves its collections as they were.
-    A stage reading ``run.artifacts`` would then see the collection as of the
-    last load, missing what an earlier stage had just written.
-    """
-    result = await session.execute(
-        select(Run)
-        .where(Run.id == run_id)
-        .options(selectinload(Run.stages), selectinload(Run.artifacts))
-        .execution_options(populate_existing=True)
-    )
-    return result.scalar_one_or_none()
+async def load_run(run_id: uuid.UUID) -> Run | None:
+    """The live run object. Every caller shares it, so changes are seen at once."""
+    return store.get_run(run_id)
 
 
 def next_stage(run: Run) -> Stage | None:
@@ -134,7 +126,6 @@ StageObserver = Callable[[Run, Stage], Awaitable[None]]
 
 
 async def advance(
-    session: AsyncSession,
     run_id: uuid.UUID,
     *,
     feedback: str | None = None,
@@ -145,7 +136,7 @@ async def advance(
     Safe to call repeatedly: it always resumes from the first incomplete stage,
     so the same call both starts a fresh run and continues an interrupted one.
     """
-    run = await load_run(session, run_id)
+    run = await load_run(run_id)
     if run is None:
         raise ValueError(f"no such run: {run_id}")
 
@@ -155,7 +146,6 @@ async def advance(
         if stage is None:
             run.status = RunStatus.COMPLETE
             run.current_stage = None
-            await session.commit()
             log.info("run %s complete", run.id)
             return run
 
@@ -170,10 +160,9 @@ async def advance(
             log.info("run %s reached unimplemented stage %s; stopping", run.id, stage.kind)
             run.status = RunStatus.RUNNING
             run.current_stage = stage.kind
-            await session.commit()
             return run
 
-        ok = await _run_stage(session, run, stage, implementation, feedback)
+        ok = await _run_stage(run, stage, implementation, feedback)
         feedback = None  # applies to the stage it was given for, not the ones after
 
         if on_stage is not None:
@@ -189,42 +178,38 @@ async def advance(
 
 
 async def _run_stage(
-    session: AsyncSession,
     run: Run,
     stage: Stage,
     implementation,
     feedback: str | None,
 ) -> bool:
-    """Execute one stage and persist everything it produced. True if it advanced."""
+    """Execute one stage and record everything it produced. True if it advanced."""
     stage.status = StageStatus.RUNNING
     stage.attempt += 1
     stage.started_at = _now()
     stage.error = None
     run.status = RunStatus.RUNNING
     run.current_stage = stage.kind
-    await session.commit()
 
     log.info("run %s stage %s starting (attempt %d)", run.id, stage.kind, stage.attempt)
 
     # Everything the stage calls records into this collector, whether or not it
-    # knows the engine exists. Persisted below even when the stage fails —
+    # knows the engine exists. Recorded below even when the stage fails —
     # a failed stage is exactly when the call log is worth having.
     with audit.collecting() as calls:
         try:
-            result: StageResult = await implementation.run(
-                StageContext(run=run, session=session, feedback=feedback)
-            )
+            result: StageResult = await implementation.run(StageContext(run=run, feedback=feedback))
         except StageFailed as exc:
-            return await _fail(session, run, stage, str(exc), calls)
-        except Exception as exc:  # noqa: BLE001 - failures land in the DB, not just the log
+            return await _fail(run, stage, str(exc), calls)
+        except Exception as exc:  # noqa: BLE001 - failures land on the run, not just the log
             log.exception("run %s stage %s raised", run.id, stage.kind)
-            return await _fail(session, run, stage, f"{type(exc).__name__}: {exc}", calls)
+            return await _fail(run, stage, f"{type(exc).__name__}: {exc}", calls)
 
-    _persist_audit(session, run, stage, calls)
+    _record_audit(run, stage, calls)
 
     for produced in result.artifacts:
         existing = [a for a in run.artifacts if a.kind == produced.kind and a.name == produced.name]
-        session.add(
+        run.artifacts.append(
             Artifact(
                 run_id=run.id,
                 stage_id=stage.id,
@@ -244,13 +229,11 @@ async def _run_stage(
     stage.input_tokens += result.input_tokens
     stage.output_tokens += result.output_tokens
     stage.completed_at = _now()
+    stage.summary = result.summary or None
 
     gated = result.needs_approval or stage.kind in APPROVAL_GATES
     stage.status = StageStatus.AWAITING_APPROVAL if gated else StageStatus.COMPLETE
     run.status = RunStatus.AWAITING_APPROVAL if gated else RunStatus.RUNNING
-
-    await session.commit()
-    await session.refresh(run, ["artifacts", "stages"])
 
     log.info(
         "run %s stage %s %s in %.1fs (%d/%d tokens)",
@@ -264,10 +247,10 @@ async def _run_stage(
     return True
 
 
-def _persist_audit(session: AsyncSession, run: Run, stage: Stage, calls: audit.Collector) -> None:
-    """Queue one AuditLog row per call. Committed with the rest of the stage."""
+def _record_audit(run: Run, stage: Stage, calls: audit.Collector) -> None:
+    """Keep one AuditLog entry per call, for the dashboard's audit view."""
     for entry in calls.entries:
-        session.add(
+        store.add_audit(
             AuditLog(
                 run_id=run.id,
                 stage_id=stage.id,
@@ -283,10 +266,8 @@ def _persist_audit(session: AsyncSession, run: Run, stage: Stage, calls: audit.C
         )
 
 
-async def _fail(
-    session: AsyncSession, run: Run, stage: Stage, message: str, calls: audit.Collector
-) -> bool:
-    _persist_audit(session, run, stage, calls)
+async def _fail(run: Run, stage: Stage, message: str, calls: audit.Collector) -> bool:
+    _record_audit(run, stage, calls)
     # A stage that failed on its third model call still spent the first two. The
     # collector is the only record of that, because the stage never got to
     # return a result — leaving these at zero would understate real usage
@@ -298,21 +279,18 @@ async def _fail(
     stage.error = message
     run.status = RunStatus.FAILED
     run.error = f"{stage.kind}: {message}"
-    await session.commit()
     log.error("run %s stage %s failed: %s", run.id, stage.kind, message)
     return False
 
 
-async def mark_stage_approved(
-    session: AsyncSession, run_id: uuid.UUID, stage_kind: StageKind
-) -> Run:
+async def mark_stage_approved(run_id: uuid.UUID, stage_kind: StageKind) -> Run:
     """Record that a human approved a gated stage, without running anything.
 
     Separate from :func:`approve` because the caller that has a human waiting —
     a Slack button — wants to answer immediately and let the rest of the
     pipeline continue in the background.
     """
-    run = await load_run(session, run_id)
+    run = await load_run(run_id)
     if run is None:
         raise ValueError(f"no such run: {run_id}")
 
@@ -321,24 +299,21 @@ async def mark_stage_approved(
         raise ValueError(f"{stage_kind} is not awaiting approval on run {run_id}")
 
     stage.status = StageStatus.COMPLETE
-    await session.commit()
     return run
 
 
 async def approve(
-    session: AsyncSession,
     run_id: uuid.UUID,
     stage_kind: StageKind,
     *,
     on_stage: StageObserver | None = None,
 ) -> Run:
     """Mark a gated stage approved and carry on."""
-    await mark_stage_approved(session, run_id, stage_kind)
-    return await advance(session, run_id, on_stage=on_stage)
+    await mark_stage_approved(run_id, stage_kind)
+    return await advance(run_id, on_stage=on_stage)
 
 
 async def request_changes(
-    session: AsyncSession,
     run_id: uuid.UUID,
     stage_kind: StageKind,
     feedback: str,
@@ -346,7 +321,7 @@ async def request_changes(
     on_stage: StageObserver | None = None,
 ) -> Run:
     """Send a gated stage back to be redone with the reviewer's feedback."""
-    run = await load_run(session, run_id)
+    run = await load_run(run_id)
     if run is None:
         raise ValueError(f"no such run: {run_id}")
 
@@ -355,12 +330,10 @@ async def request_changes(
         raise ValueError(f"{stage_kind} is not a stage of run {run_id}")
 
     stage.status = StageStatus.PENDING
-    await session.commit()
-    return await advance(session, run_id, feedback=feedback, on_stage=on_stage)
+    return await advance(run_id, feedback=feedback, on_stage=on_stage)
 
 
 async def rerun_stage(
-    session: AsyncSession,
     run_id: uuid.UUID,
     stage_kind: StageKind,
     *,
@@ -373,7 +346,7 @@ async def rerun_stage(
     about to change; leaving them complete would leave the run internally
     inconsistent.
     """
-    run = await load_run(session, run_id)
+    run = await load_run(run_id)
     if run is None:
         raise ValueError(f"no such run: {run_id}")
 
@@ -387,8 +360,8 @@ async def rerun_stage(
             stage.error = None
             stage.started_at = None
             stage.completed_at = None
+            stage.summary = None
 
     run.error = None
     run.status = RunStatus.PENDING
-    await session.commit()
-    return await advance(session, run_id, feedback=feedback, on_stage=on_stage)
+    return await advance(run_id, feedback=feedback, on_stage=on_stage)

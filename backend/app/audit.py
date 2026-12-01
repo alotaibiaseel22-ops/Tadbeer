@@ -2,7 +2,7 @@
 
 Two audiences. Debugging: when a stage fails, the audit log says whether the
 model was even reached, how long it took, and which external call broke. And
-the report: "the pipeline made 11 model calls totalling 47k tokens and 34 Asana
+the report: "the pipeline made 11 model calls totalling 47k tokens and 34 ClickUp
 requests" is evidence, where a screenshot is an anecdote.
 
 Collection uses a context variable rather than threading a logger through every
@@ -78,8 +78,12 @@ def record_llm(
     output_tokens: int = 0,
     thought_tokens: int = 0,
     output_model: str | None = None,
+    agent: str | None = None,
     error: str | None = None,
 ) -> None:
+    detail: dict = {"schema": output_model, "thought_tokens": thought_tokens}
+    if agent:
+        detail["agent"] = agent  # the CrewAI agent that made the call
     record(
         AuditEntry(
             kind="llm",
@@ -88,7 +92,7 @@ def record_llm(
             duration_ms=duration_ms,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
-            detail={"schema": output_model, "thought_tokens": thought_tokens},
+            detail=detail,
             error=error,
         )
     )

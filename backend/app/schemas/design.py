@@ -36,7 +36,10 @@ class Diagram(BaseModel):
     kind: DiagramKind = Field(description="Which of the four required views this is")
     title: str = Field(description="Short human-readable diagram title")
     explanation: str = Field(
-        description="Two to four sentences explaining what the diagram shows and why"
+        description=(
+            "Three to five sentences explaining what the diagram shows and the key "
+            "design decisions visible in it"
+        )
     )
     mermaid: str = Field(
         description=(
@@ -49,7 +52,12 @@ class Diagram(BaseModel):
 class SystemDesign(BaseModel):
     """Four diagrams describing the system the plan is going to build."""
 
-    overview: str = Field(description="A paragraph describing the overall system design approach")
+    overview: str = Field(
+        description=(
+            "Two paragraphs: the overall architecture and why, then how data and "
+            "requests flow through it, naming the main components"
+        )
+    )
     technology_choices: list[str] = Field(
         description="Key technology decisions, each with a one-line justification"
     )

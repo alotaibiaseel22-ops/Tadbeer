@@ -20,7 +20,11 @@ import {
   ListIcon,
 } from '../components/icons.jsx'
 
+// Home page after sign-in: headline stats, the current project, every
+// project, and a recent-activity feed. Refreshes every POLL_MS.
+
 const POLL_MS = 4000
+// Run statuses that count as "active" in the stats (not finished, failed or cancelled).
 const ACTIVE = new Set(['PENDING', 'RUNNING', 'AWAITING_APPROVAL'])
 
 function greeting() {
@@ -39,10 +43,13 @@ function today() {
   })
 }
 
+// "https://github.com/owner/repo" -> "owner/repo", for a shorter label.
 function repoName(url) {
   return url ? url.replace(/^https:\/\/github\.com\//, '') : null
 }
 
+// One external link (Slack / ClickUp / GitHub). Rendered as plain text until
+// the pipeline has created the thing it points to.
 function Integration({ icon: Icon, label, value, href }) {
   const body = (
     <>
@@ -65,6 +72,7 @@ function Integration({ icon: Icon, label, value, href }) {
   )
 }
 
+// The large card for the current project: progress, links and shortcuts.
 function FeaturedProject({ run }) {
   const phase = phaseInfo(run)
   const slackUrl = useSlackUrl(run.slack_channel_id)
@@ -128,6 +136,7 @@ function FeaturedProject({ run }) {
   )
 }
 
+// One compact row in the "All Projects" list.
 function ProjectRow({ run }) {
   const phase = phaseInfo(run)
   return (
@@ -153,9 +162,10 @@ function ProjectRow({ run }) {
 export default function Dashboard() {
   const { user } = useAuth()
   const [showNew, setShowNew] = useState(false)
+  // Two independent polls: the run list and the latest 6 activity events.
   const { data: runs, error, loading } = usePolling(listRuns, POLL_MS)
   const { data: activity } = usePolling(() => getRecentActivity(6), POLL_MS)
-  const list = runs || []
+  const list = runs || [] // null until the first response arrives
   const firstName = (user?.fullName || '').split(' ')[0]
 
   const stats = [
@@ -185,6 +195,7 @@ export default function Dashboard() {
     },
   ]
 
+  // Feature the project the user last opened; otherwise the newest one.
   const stored = getCurrentProject()
   const featured = list.find((r) => r.id === stored) || list[0]
 

@@ -33,6 +33,12 @@ import {
   XIcon,
 } from '../components/icons.jsx'
 
+// Project Overview: the main page for one pipeline run. From top to bottom:
+// the stage progress bar, links and team, the project plan (with approve /
+// request changes), the prototype, and ClickUp monitoring (deviations from
+// the plan and revised-schedule proposals). Polls the run via useProject.
+
+// Badge colour for risk likelihood / impact in the plan.
 const LEVEL_BADGE = {
   low: 'bg-green-50 text-green-700',
   medium: 'bg-amber-50 text-amber-700',
@@ -59,10 +65,13 @@ function SectionTitle({ children }) {
 
 // ---------------------------------------------------------------- phases
 
+// One stage in the progress strip. A stage awaiting approval counts as done:
+// its output exists, it is only waiting for a human decision.
 function Phase({ stage }) {
   const done = stage.status === 'COMPLETE' || stage.status === 'AWAITING_APPROVAL'
   const running = stage.status === 'RUNNING'
   const failed = stage.status === 'FAILED'
+  // Stages report no percentage, so a running stage shows a fixed half-full bar.
   const fill = done || failed ? '100%' : running ? '55%' : '0%'
   return (
     <div className="min-w-0 flex-1">
@@ -513,12 +522,16 @@ function DeviationRow({ deviation: d }) {
   )
 }
 
+// Differences the monitor found between the approved WBS and ClickUp today
+// (overdue, renamed, deleted tasks...). Resolved ones are folded away.
 function DeviationsSection({ run, onChecked }) {
   const [checking, setChecking] = useState(false)
   const [checkError, setCheckError] = useState(null)
   const open = run.deviations.filter((d) => !d.resolved_at)
   const resolved = run.deviations.filter((d) => d.resolved_at)
 
+  // Run the monitor immediately instead of waiting for its next interval. The
+  // response is the updated run, handed up so the page shows it at once.
   async function checkNow() {
     setChecking(true)
     setCheckError(null)
@@ -586,6 +599,7 @@ const PROPOSAL_BADGE = {
   REJECTED: { label: 'Not applied', className: 'bg-slate-100 text-slate-600' },
 }
 
+// One revised-schedule proposal: a table of old vs. new due dates, with reasons.
 function ProposalCard({ proposal: p }) {
   const badge = PROPOSAL_BADGE[p.status] || PROPOSAL_BADGE.REJECTED
   const decided = p.decided_at
@@ -641,12 +655,17 @@ function ProposalCard({ proposal: p }) {
   )
 }
 
+// Schedule Recovery: ask the agent for new due dates, see past proposals.
+// Approval happens in Slack; this section only requests and displays.
 function ScheduleSection({ run, onRequested }) {
   const [asking, setAsking] = useState(false)
   const [askError, setAskError] = useState(null)
-  const proposals = run.schedule_proposals || []
+  const proposals = run.schedule_proposals || [] // newest first
+  // Only one proposal may wait for approval at a time, so the button is
+  // disabled while one is pending.
   const pending = proposals.find((p) => p.status === 'PENDING')
   const [latest, ...older] = proposals
+  // Busy if this browser just asked, or the backend says the agent is working.
   const busy = asking || run.schedule_busy
 
   async function ask() {
@@ -715,6 +734,9 @@ function newest(a, b) {
 export default function ProjectOverview() {
   const { id } = useParams()
   const project = useProject(id)
+  // `checked` is the run returned by "Check ClickUp now"; `polled` is the
+  // regular poll. Whichever saw the later ClickUp check is shown, so a
+  // poll that started before the manual check cannot overwrite its result.
   const [checked, setChecked] = useState(null)
   const polled = project.data
   const merged = checked && polled && checked.id === polled.id ? newest(checked, polled) : polled

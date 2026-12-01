@@ -14,6 +14,13 @@ import Settings from './pages/Settings.jsx'
 import Layout from './components/Layout.jsx'
 import ProtectedRoute from './components/ProtectedRoute.jsx'
 
+/**
+ * Every page of the dashboard and the URL it lives at.
+ *
+ * /login and /register are public. Everything else is wrapped in
+ * <ProtectedRoute> (redirects to /login when signed out) and <Layout>
+ * (sidebar + header), whose <Outlet> renders the matched child route.
+ */
 export default function App() {
   return (
     <Routes>
@@ -48,6 +55,8 @@ export default function App() {
         />
         <Route path="/wbs" element={<ProjectOverviewIndex section="wbs" title="Work Breakdown" />} />
 
+        {/* Per-project pages. :id is a pipeline run id: the dashboard shows
+            each run as a "project" (see useProject, which calls getRun). */}
         <Route path="/projects/:id" element={<ProjectOverview />} />
         <Route path="/projects/:id/requirements" element={<Requirements />} />
         <Route path="/projects/:id/diagrams" element={<Diagrams />} />
@@ -55,6 +64,7 @@ export default function App() {
         <Route path="/projects/:id/wbs" element={<WorkBreakdown />} />
       </Route>
 
+      {/* Unknown URL: go to /login, which forwards signed-in users to /dashboard. */}
       <Route path="*" element={<Navigate to="/login" replace />} />
     </Routes>
   )

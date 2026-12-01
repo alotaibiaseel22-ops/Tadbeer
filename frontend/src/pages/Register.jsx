@@ -5,6 +5,11 @@ import { LockIcon, MailIcon, UserIcon } from '../components/icons.jsx'
 import { useAuth } from '../context/AuthContext.jsx'
 import { getAuthConfig } from '../lib/api.js'
 
+/**
+ * Sign-up page. Asks the backend whether registration is allowed
+ * (ALLOW_REGISTRATION) and shows a notice instead of the form if not.
+ * A new account is signed in straight away and sent to /projects.
+ */
 export default function Register() {
   const [form, setForm] = useState({ full_name: '', email: '', username: '', password: '' })
   const [confirm, setConfirm] = useState('')
@@ -14,6 +19,8 @@ export default function Register() {
   const { user, register } = useAuth()
   const navigate = useNavigate()
 
+  // Runs once on mount ([] = no dependencies). If the check fails we keep
+  // showing the form; the backend still refuses sign-up when it is off.
   useEffect(() => {
     getAuthConfig()
       .then((config) => setAllowed(config.allow_registration))
@@ -22,11 +29,13 @@ export default function Register() {
 
   if (user) return <Navigate to="/dashboard" replace />
 
+  // set('email') returns an onChange handler that updates just that field.
   const set = (key) => (event) => setForm({ ...form, [key]: event.target.value })
 
   async function handleSubmit(event) {
     event.preventDefault()
     setError('')
+    // Checked here only; the backend never sees the confirmation field.
     if (form.password !== confirm) {
       setError('The two passwords do not match.')
       return

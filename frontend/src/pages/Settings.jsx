@@ -11,6 +11,11 @@ import {
   SparkIcon,
 } from '../components/icons.jsx'
 
+// Settings page: a read-only view of how the backend is configured (which
+// integrations are connected, which notifications are on). Values come from
+// the backend's .env; nothing on this page writes to it.
+
+// Icon and colour per integration card.
 const SERVICE_STYLE = {
   Slack: { icon: ChatIcon, className: 'bg-purple-50 text-purple-600' },
   ClickUp: { icon: ListIcon, className: 'bg-pink-50 text-pink-600' },

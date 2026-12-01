@@ -15,7 +15,14 @@ function toUser(session, profile) {
   }
 }
 
+/**
+ * Holds who is signed in and exposes login / register / logout / saveProfile.
+ *
+ * `session` (token + username) is kept in localStorage so a page refresh stays
+ * signed in; `profile` is the full account details fetched from /api/auth/me.
+ */
 export function AuthProvider({ children }) {
+  // Lazy initial state: read localStorage once on first render, not every render.
   const [session, setSession] = useState(() => api.getStoredSession())
   const [profile, setProfile] = useState(null)
 
@@ -45,6 +52,8 @@ export function AuthProvider({ children }) {
     return updated
   }
 
+  // Any API call answered 401 (token expired or account deleted) signs the
+  // user out, which makes ProtectedRoute send them back to /login.
   useEffect(() => {
     api.setUnauthorizedHandler(logout)
   }, [logout])
@@ -67,6 +76,7 @@ export function AuthProvider({ children }) {
   )
 }
 
+/** Access the auth state from any component: `const { user, logout } = useAuth()`. */
 export function useAuth() {
   return useContext(AuthContext)
 }

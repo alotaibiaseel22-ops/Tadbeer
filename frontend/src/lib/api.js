@@ -1,3 +1,8 @@
+// Every call the dashboard makes to the backend goes through this file.
+// Paths are relative (/api/...): in development Vite proxies them to the
+// backend on port 8000 (see vite.config.js).
+
+// localStorage keys for the login session.
 const TOKEN_KEY = 'tadbeer_token'
 const USER_KEY = 'tadbeer_username'
 
@@ -17,6 +22,7 @@ export function clearSession() {
   localStorage.removeItem(USER_KEY)
 }
 
+/** An error carrying the HTTP status (0 = backend unreachable) and the backend's message. */
 export class ApiError extends Error {
   constructor(status, message) {
     super(message)
@@ -24,12 +30,18 @@ export class ApiError extends Error {
   }
 }
 
+// Called on any 401. AuthContext sets it to logout(); a no-op until then.
 let onUnauthorized = () => {}
 
 export function setUnauthorizedHandler(handler) {
   onUnauthorized = handler
 }
 
+/**
+ * fetch() wrapper: adds the JSON and Bearer-token headers, turns non-2xx
+ * responses into ApiError with the backend's `detail` message, and returns
+ * the parsed JSON body (or null for 204 No Content).
+ */
 async function request(path, options = {}) {
   const session = getStoredSession()
   const headers = { 'Content-Type': 'application/json', ...options.headers }
@@ -50,6 +62,7 @@ async function request(path, options = {}) {
     } catch {
       // keep the generic message
     }
+    // A 401 from the login form just means a wrong password, not an expired session.
     if (response.status === 401 && path !== '/api/auth/login') onUnauthorized()
     throw new ApiError(response.status, detail)
   }

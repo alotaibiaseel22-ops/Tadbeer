@@ -52,9 +52,16 @@ above still apply.
 
 
 class WbsStage:
+    """Stage 3: break the approved plan into tasks and publish them to ClickUp."""
+
     kind = StageKind.WBS
 
     async def run(self, ctx: StageContext) -> StageResult:
+        """Generate the WBS, check its dependencies, then publish it (if enabled).
+
+        After publishing, the tasks are read back from ClickUp and stored as the
+        baseline the monitor later compares against to detect slips and edits.
+        """
         plan = artifact_data(ctx.run, ArtifactKind.PLAN)
         requirements = artifact_data(ctx.run, ArtifactKind.REQUIREMENTS)
         prompt = (
@@ -134,6 +141,12 @@ class WbsStage:
 
     @staticmethod
     def _validate_dependencies(wbs: WorkBreakdownStructure) -> None:
+        """Reject duplicate ids and any dependency on a task not listed earlier.
+
+        Requiring dependencies to point backwards guarantees there are no cycles,
+        so the tasks can be published to ClickUp in order and every dependency
+        already exists when it is linked.
+        """
         seen: set[str] = set()
         for task in wbs.tasks:
             if task.id in seen:

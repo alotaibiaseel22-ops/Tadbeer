@@ -22,6 +22,8 @@ from app.projects import Project
 
 @dataclass
 class LinkCheck:
+    """The result of checking one link, shown next to that field on the project form."""
+
     service: str  # "slack" | "clickup" | "github"
     #: "ok", "failed" (wrong id or no access), or "unchecked" (not configured / unreachable).
     status: str
@@ -35,6 +37,7 @@ class LinkCheck:
 
 
 async def check_slack(channel_id: str) -> LinkCheck:
+    """Confirm the channel exists and the bot is a member (it must be, to read messages)."""
     # Imported here: the Slack module builds the bot app at import time.
     from app.integrations import slack
 
@@ -43,6 +46,8 @@ async def check_slack(channel_id: str) -> LinkCheck:
     try:
         info = await slack.app.client.conversations_info(channel=channel_id)
     except Exception as exc:  # noqa: BLE001 - reported to the user, never raised
+        # Slack's error code (e.g. "channel_not_found") is in exc.response["error"];
+        # this reads it safely even when the exception has no response at all.
         error = getattr(getattr(exc, "response", None), "get", lambda _k: None)("error")
         if error == "channel_not_found":
             return LinkCheck(
@@ -73,6 +78,7 @@ async def check_slack(channel_id: str) -> LinkCheck:
 
 
 async def check_clickup(list_id: str) -> LinkCheck:
+    """Confirm the backend's ClickUp token can open the list the WBS will be published to."""
     if not settings.clickup_api_token:
         return LinkCheck("clickup", "unchecked", "ClickUp is not configured on the backend.")
     try:
@@ -103,11 +109,13 @@ async def check_clickup(list_id: str) -> LinkCheck:
         if teams is not None and teams.is_success
         else []
     )
+    # With several workspaces we cannot tell which one owns the list, so no link.
     url = f"https://app.clickup.com/{team_ids[0]}/v/li/{list_id}" if len(team_ids) == 1 else None
     return LinkCheck("clickup", "ok", f"Found the list “{name}”{where}.", name, url)
 
 
 async def check_github(repo: str) -> LinkCheck:
+    """Confirm the token can push to ``owner/name``, where the prototype is committed."""
     if not settings.github_token:
         return LinkCheck("github", "unchecked", "GitHub is not configured on the backend.")
     try:
@@ -145,6 +153,7 @@ async def check_github(repo: str) -> LinkCheck:
 
 
 async def check_project(project: Project) -> list[LinkCheck]:
+    """Run all three checks concurrently, so saving waits for the slowest, not the sum."""
     return list(
         await asyncio.gather(
             check_slack(project.slack_channel_id),

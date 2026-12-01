@@ -17,6 +17,11 @@ import {
   ShieldIcon,
 } from '../components/icons.jsx'
 
+// Requirements page: what the INGEST agent extracted from the Slack
+// conversation (features, constraints, actors, open questions), plus a
+// documentation tab combining requirements with the approved plan.
+
+// MoSCoW priority from the backend -> the label and colour shown to users.
 const PRIORITY = {
   MUST: { label: 'High', className: 'bg-red-50 text-red-600' },
   SHOULD: { label: 'Medium', className: 'bg-amber-50 text-amber-700' },
@@ -24,6 +29,7 @@ const PRIORITY = {
   WONT: { label: "Won't", className: 'bg-slate-100 text-slate-500' },
 }
 
+// Icon and colour per requirement type.
 const TYPE = {
   functional: { icon: BoltIcon, className: 'text-blue-600' },
   non_functional: { icon: ShieldIcon, className: 'text-purple-600' },

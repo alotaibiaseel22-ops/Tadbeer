@@ -15,6 +15,10 @@ import {
   UserIcon,
 } from '../components/icons.jsx'
 
+// Profile page: edit your own details and change your password. Saved to the
+// backend (users.json), so they follow the account to any browser.
+
+// The editable profile fields; keys match the backend's ProfileIn model.
 const FIELDS = [
   { key: 'full_name', label: 'Full Name', icon: UserIcon, type: 'text' },
   { key: 'email', label: 'Email', icon: MailIcon, type: 'email' },
@@ -24,6 +28,7 @@ const FIELDS = [
   { key: 'role', label: 'Role', icon: BriefcaseIcon, type: 'text' },
 ]
 
+// Shared Tailwind class strings for inputs and buttons on this page.
 const INPUT =
   'mt-1 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm text-slate-900 focus:border-teal-500 focus:outline-none focus:ring-2 focus:ring-teal-500/20'
 const PRIMARY =

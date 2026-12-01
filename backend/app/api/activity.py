@@ -73,6 +73,8 @@ CHANGE_TITLE = {
 
 @dataclass
 class Event:
+    """One row of the timeline. ``id`` is stable across polls so React can key on it."""
+
     id: str
     kind: str
     title: str
@@ -217,6 +219,8 @@ def run_events(run: Run, *, include_upcoming: bool = True) -> list[Event]:
                 )
             )
 
+    # Approvals, deviations and proposals were appended after the stages, so
+    # sort everything by time to interleave them in the order they happened.
     dated = sorted((e for e in events if e.at), key=lambda e: e.at)
     if not include_upcoming:
         return dated

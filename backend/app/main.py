@@ -68,6 +68,11 @@ async def _start_slack():
 
 
 def _start_monitor() -> asyncio.Task | None:
+    """Start the background ClickUp monitor, or return None when it is switched off.
+
+    The monitor needs all three settings: ClickUp publishing on, monitoring on,
+    and an API token. Returning the task lets the lifespan cancel it on shutdown.
+    """
     if not (settings.clickup_enabled and settings.monitor_enabled and settings.clickup_api_token):
         log.info("ClickUp monitor is off (needs CLICKUP_ENABLED, MONITOR_ENABLED and a token)")
         return None
@@ -78,6 +83,10 @@ def _start_monitor() -> asyncio.Task | None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    """Start Slack and the monitor before serving requests; stop them on shutdown.
+
+    Code before ``yield`` runs once at startup, code after it once at shutdown.
+    """
     log.info("pm-fyp backend starting (model=%s)", settings.llm_model)
     log.info("pipeline state is in memory only; runs are lost when this process stops")
     _prepare_users_file()
@@ -106,6 +115,8 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+# The dashboard normally reaches this API through Vite's /api proxy (same origin).
+# CORS only matters if a page on port 3000 calls port 8000 directly.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
@@ -121,6 +132,7 @@ app.include_router(projects_router)
 
 @app.get("/health")
 async def health() -> dict[str, str]:
+    """Liveness check: answers without touching Slack, ClickUp or the LLM."""
     return {"status": "ok"}
 
 

@@ -25,6 +25,8 @@ router = APIRouter(prefix="/api/projects", tags=["projects"])
 
 
 class ProjectIn(BaseModel):
+    """Body of POST /api/projects. Every link is required when creating."""
+
     name: str
     description: str = ""
     slack_channel_id: str
@@ -33,6 +35,8 @@ class ProjectIn(BaseModel):
 
 
 class ProjectPatch(BaseModel):
+    """Body of PATCH: only the fields sent are changed; None means "leave as is"."""
+
     name: str | None = None
     description: str | None = None
     slack_channel_id: str | None = None
@@ -71,12 +75,18 @@ class ProjectOut(BaseModel):
 
 
 def _runs_for(project_id: str) -> list[Run]:
+    """This project's runs, newest first (the order the store keeps them in)."""
     return [run for run in store.list_runs() if run.project_id == project_id]
 
 
 def _out(
     project: projects.Project, viewer: users.User, owners: dict[str, users.User], checks=None
 ) -> ProjectOut:
+    """Build the API response for one project as seen by ``viewer``.
+
+    ``owners`` is passed in so listing many projects reads users.json once,
+    not once per project. ``is_owner`` lets the dashboard hide edit buttons.
+    """
     owner = owners.get(project.owner_id)
     runs = _runs_for(project.id)
     latest = runs[0] if runs else None
@@ -102,6 +112,8 @@ def _out(
 
 
 def _owners() -> dict[str, users.User]:
+    """Users by id, for showing owner names. An unreadable users.json just hides
+    the names instead of failing the whole request."""
     try:
         return {u.id: u for u in users.load_users()}
     except users.UsersFileError:
@@ -109,10 +121,16 @@ def _owners() -> dict[str, users.User]:
 
 
 def _file_failure(exc: Exception) -> HTTPException:
+    """Report a broken projects.json as a 500 carrying the reason."""
     return HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc))
 
 
 async def _load(project_id: str) -> projects.Project:
+    """Fetch one project or raise 404.
+
+    File access runs in a worker thread so it does not block the event loop,
+    which is also serving Slack and the monitor.
+    """
     try:
         project = await asyncio.to_thread(projects.get_project, project_id)
     except projects.ProjectsFileError as exc:
@@ -123,6 +141,7 @@ async def _load(project_id: str) -> projects.Project:
 
 
 def _owned(project: projects.Project, user: users.User) -> None:
+    """Raise 403 unless ``user`` owns ``project`` (required to edit or delete)."""
     if project.owner_id != user.id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,

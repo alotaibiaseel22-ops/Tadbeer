@@ -14,9 +14,12 @@ from app.orchestrator.base import ProducedArtifact, StageContext, StageResult
 
 
 class DoneStage:
+    """Final stage: collect counts and links from earlier artifacts into one summary."""
+
     kind = StageKind.DONE
 
     async def run(self, ctx: StageContext) -> StageResult:
+        """Build the SUMMARY artifact. Missing artifacts count as empty, never as an error."""
         run = ctx.run
         latest = _latest_by_kind(run)
 
@@ -35,6 +38,7 @@ class DoneStage:
                 "phases": len(plan.get("phases", [])),
                 "tasks": len(wbs.get("tasks", [])),
                 "dependencies": sum(len(t.get("depends_on", [])) for t in wbs.get("tasks", [])),
+                # Count distinct names: a redrawn diagram adds a version, not a diagram.
                 "diagrams": len({a.name for a in diagrams}),
                 "screens": len(prototype.get("screens", [])),
             },

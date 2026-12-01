@@ -87,9 +87,17 @@ Produce the file set again with those problems fixed.
 
 
 class PrototypeStage:
+    """Stage 5: generate a clickable prototype, commit it to GitHub, deploy it to Vercel."""
+
     kind = StageKind.PROTOTYPE
 
     async def run(self, ctx: StageContext) -> StageResult:
+        """Build the prototype from the plan, requirements and approved diagrams.
+
+        If the run belongs to a project, files go into that project's repository;
+        otherwise a new repository named after the run is created. The live
+        Vercel URL and repository URL are saved on the run for the dashboard.
+        """
         plan = artifact_data(ctx.run, ArtifactKind.PLAN)
         requirements = artifact_data(ctx.run, ArtifactKind.REQUIREMENTS)
         diagrams = _diagrams(ctx.run)
@@ -105,6 +113,8 @@ class PrototypeStage:
 
         prototype, input_tokens, output_tokens = await self._generate(prompt)
 
+        # {path: contents} for every file to commit. The README is written by
+        # code, not the model, so it always matches what was actually generated.
         files = prototype.file_map()
         files["README.md"] = readme(ctx.run.title, prototype, diagrams)
 

@@ -17,6 +17,12 @@ import {
   PlusIcon,
 } from '../components/icons.jsx'
 
+// Projects page: the saved project records (projects.json on the backend).
+// A project links one Slack channel to one ClickUp list and one GitHub repo;
+// running /pm start in that channel creates a pipeline run for it.
+// Everyone can see every project, but only the owner can edit or delete it.
+
+// Badge colour for the project's latest run status; any other status is purple.
 const STATUS_BADGE = {
   COMPLETE: 'bg-green-50 text-green-700',
   FAILED: 'bg-red-50 text-red-600',
@@ -24,6 +30,7 @@ const STATUS_BADGE = {
   CANCELLED: 'bg-slate-100 text-slate-500',
 }
 
+// One "Slack / ClickUp / GitHub: <id>" line; a link when we know the URL.
 function LinkRow({ icon: Icon, label, value, href }) {
   return (
     <div className="flex min-w-0 items-center gap-2 text-sm">
@@ -46,13 +53,15 @@ function LinkRow({ icon: Icon, label, value, href }) {
   )
 }
 
+// One project: its links, its latest run, and owner-only Edit / Delete.
 function ProjectCard({ project, onEdit, onChanged }) {
   const slackUrl = useSlackUrl(project.slack_channel_id)
-  const [checks, setChecks] = useState(null)
-  const [busy, setBusy] = useState(null)
+  const [checks, setChecks] = useState(null) // link-check results, once "Check links" is pressed
+  const [busy, setBusy] = useState(null) // null | 'check' | 'delete': disables buttons meanwhile
   const [error, setError] = useState(null)
-  const [confirming, setConfirming] = useState(false)
+  const [confirming, setConfirming] = useState(false) // showing the "Delete this project?" bar
 
+  // Ask the backend to re-check Slack, ClickUp and GitHub access for this project.
   async function check() {
     setBusy('check')
     setError(null)
@@ -70,13 +79,14 @@ function ProjectCard({ project, onEdit, onChanged }) {
     setError(null)
     try {
       await deleteProject(project.id)
-      onChanged()
+      onChanged() // reload the list; this card disappears, so busy is not reset
     } catch (err) {
       setError(err.message)
       setBusy(null)
     }
   }
 
+  // ClickUp's web URL needs the workspace id, which only the link check returns.
   const clickupUrl = checks?.find((c) => c.service === 'clickup')?.url
 
   return (
@@ -188,6 +198,7 @@ function ProjectCard({ project, onEdit, onChanged }) {
 }
 
 export default function Projects() {
+  // Slow poll (15 s): projects change rarely, but teammates may add one.
   const { data, error, loading, refresh } = usePolling(listProjects, 15000)
   const [editing, setEditing] = useState(null) // null | 'new' | project
 
@@ -225,6 +236,7 @@ export default function Projects() {
         </div>
       )}
 
+      {/* The same modal creates (project=null) or edits an existing project. */}
       {editing && (
         <NewProjectModal
           project={editing === 'new' ? null : editing}

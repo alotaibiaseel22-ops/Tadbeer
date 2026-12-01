@@ -20,6 +20,11 @@ import {
   UsersFlowIcon,
 } from '../components/icons.jsx'
 
+// System Diagrams page: the Mermaid diagrams from the DESIGN stage, as cards
+// with a live preview. Diagrams are approved here on the dashboard, not in
+// Slack, because they need to be seen full size to be reviewed.
+
+// Icon per diagram kind (the DiagramKind values from the backend).
 const KIND_ICON = {
   USE_CASE: UsersFlowIcon,
   ARCHITECTURE: LayersIcon,
@@ -27,6 +32,7 @@ const KIND_ICON = {
   SEQUENCE: SequenceIcon,
 }
 
+// One clickable diagram card; clicking opens the full-size DiagramViewer.
 function DiagramCard({ diagram, approved, awaiting, onOpen }) {
   const kind = diagram.data?.kind
   const Icon = KIND_ICON[kind] || GitBranchIcon
@@ -77,15 +83,18 @@ function DiagramCard({ diagram, approved, awaiting, onOpen }) {
 export default function Diagrams() {
   const { id } = useParams()
   const project = useProject(id)
-  const [open, setOpen] = useState(null)
+  const [open, setOpen] = useState(null) // id of the diagram shown full size, or null
 
   return (
     <ProjectGate {...project} run={project.data} title="System Diagrams">
       {(run) => {
+        // Only the newest version of each diagram (a revision adds versions).
         const diagrams = latestDiagrams(run)
         const approved = stageApproved(run, 'DESIGN')
         const awaiting = stageAwaiting(run, 'DESIGN')
         const designStage = run.stages.find((s) => s.kind === 'DESIGN')
+        // Overview and technology choices describe the whole design, so the
+        // backend copies them onto every diagram; read them from the first.
         const { overview, technology_choices: technology } = diagrams[0]?.data || {}
         const current = diagrams.find((d) => d.id === open)
 

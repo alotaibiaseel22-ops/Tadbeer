@@ -960,6 +960,12 @@ def register(app: AsyncApp) -> None:
 
     @app.action("stage_approve")
     async def on_stage_approve(ack, body, client):
+        """The Approve button on an approval card: record it, close the card, run the next stage.
+
+        Only the plan is approved in Slack; for any other stage (engine.DASHBOARD_APPROVED)
+        the user is pointed to the dashboard instead.
+        """
+        # Slack requires an ack within 3 seconds or shows the user an error.
         await ack()
         payload = json.loads(body["actions"][0]["value"])
         user = body.get("user", {}).get("username") or body.get("user", {}).get("id")
@@ -967,6 +973,8 @@ def register(app: AsyncApp) -> None:
         channel = body["channel"]["id"]
         message_ts = body.get("message", {}).get("ts")
         try:
+            # stage is None when someone already decided it (e.g. a double click,
+            # or a teammate clicked first).
             run, stage = _gated_stage(payload)
             if StageKind(payload["stage"]) in engine.DASHBOARD_APPROVED:
                 await whisper(client, channel, user_id, _on_dashboard(run, payload))
@@ -1008,6 +1016,11 @@ def register(app: AsyncApp) -> None:
 
     @app.action("stage_request_changes")
     async def on_stage_request_changes(ack, body, client):
+        """The Request changes button: open a modal asking what to change.
+
+        The decision itself is recorded in :func:`on_stage_feedback` when the
+        modal is submitted, so cancelling the modal changes nothing.
+        """
         await ack()
         payload = json.loads(body["actions"][0]["value"])
         kind = StageKind(payload["stage"])
@@ -1053,6 +1066,7 @@ def register(app: AsyncApp) -> None:
 
     @app.view("stage_feedback")
     async def on_stage_feedback(ack, body, client):
+        """Feedback modal submitted: record "changes requested" and re-run the stage with it."""
         await ack()
         payload = json.loads(body["view"]["private_metadata"])
         feedback = body["view"]["state"]["values"]["feedback_block"]["feedback"]["value"].strip()
@@ -1096,6 +1110,11 @@ def register(app: AsyncApp) -> None:
 
     @app.action("schedule_approve")
     async def on_schedule_approve(ack, body, client):
+        """Approve a revised schedule: write the new due dates to ClickUp.
+
+        Partial failure is reported on the card rather than hidden, since some
+        dates may already have been changed in ClickUp.
+        """
         await ack()
         user = body.get("user", {}).get("username") or body.get("user", {}).get("id")
         user_id = body.get("user", {}).get("id")
@@ -1123,6 +1142,7 @@ def register(app: AsyncApp) -> None:
 
     @app.action("schedule_dismiss")
     async def on_schedule_dismiss(ack, body, client):
+        """Dismiss a revised schedule without feedback; ClickUp is left untouched."""
         await ack()
         user = body.get("user", {}).get("username") or body.get("user", {}).get("id")
         user_id = body.get("user", {}).get("id")
@@ -1143,6 +1163,7 @@ def register(app: AsyncApp) -> None:
 
     @app.action("schedule_request_changes")
     async def on_schedule_request_changes(ack, body, client):
+        """Open a modal asking how the proposed schedule should change."""
         await ack()
         await client.views_open(
             trigger_id=body["trigger_id"],
@@ -1177,6 +1198,7 @@ def register(app: AsyncApp) -> None:
 
     @app.view("schedule_feedback")
     async def on_schedule_feedback(ack, body, client):
+        """Reject the proposal with the given feedback and immediately draft a new one."""
         await ack()
         payload = json.loads(body["view"]["private_metadata"])
         feedback = body["view"]["state"]["values"]["feedback_block"]["feedback"]["value"].strip()
@@ -1202,6 +1224,7 @@ def register(app: AsyncApp) -> None:
 
     @app.command("/pm")
     async def on_command(ack, command, client, respond):
+        """The /pm slash command: ``start``, ``status``, ``cancel``, anything else shows help."""
         # Acknowledge inside Slack's three-second window before doing anything.
         await ack()
 
@@ -1234,6 +1257,11 @@ def register(app: AsyncApp) -> None:
 
 
 async def _start(channel: str, thread_ts: str | None, command: dict, client, respond) -> None:
+    """``/pm start``: create a run for this channel and launch the pipeline in the background.
+
+    Refuses if a run is already active here, so one conversation never has two
+    pipelines writing to the same ClickUp list and repository.
+    """
     existing = await active_run(channel, thread_ts)
     if existing is not None and existing.status in (
         RunStatus.RUNNING,
@@ -1297,6 +1325,7 @@ async def _start(channel: str, thread_ts: str | None, command: dict, client, res
 
 
 async def _status(channel: str, thread_ts: str | None, respond) -> None:
+    """``/pm status``: describe the latest run in this channel."""
     run = await active_run(channel, thread_ts)
     if run is None:
         await respond("No runs here yet. Use `/pm start`.")
@@ -1305,6 +1334,11 @@ async def _status(channel: str, thread_ts: str | None, respond) -> None:
 
 
 async def _cancel(channel: str, thread_ts: str | None, respond) -> None:
+    """``/pm cancel``: mark the latest run cancelled, freeing the channel for a new /pm start.
+
+    This only changes the status flag. It does not interrupt a stage that is
+    already running; it is meant for a run waiting at an approval gate.
+    """
     run = await active_run(channel, thread_ts)
     if run is None:
         await respond("There is no run here to cancel.")

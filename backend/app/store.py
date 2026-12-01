@@ -21,6 +21,8 @@ from app.models import AuditLog, Run, SlackMessage, Stage
 
 
 class Store:
+    """Runs, captured Slack messages and audit entries, held in plain dicts and lists."""
+
     def __init__(self) -> None:
         self.reset()
 
@@ -56,6 +58,7 @@ class Store:
         return max(matching, key=lambda run: run.created_at, default=None)
 
     def get_stage(self, stage_id: uuid.UUID) -> Stage | None:
+        """Find a stage by id across all runs. A linear scan is fine at this scale."""
         for run in self.runs.values():
             for stage in run.stages:
                 if stage.id == stage_id:
@@ -90,9 +93,13 @@ class Store:
             ]
         else:
             matching = [m for m in self.messages.values() if m.run_id == run.id]
+        # Bot messages are left out so the model never reads its own replies
+        # back as requirements. Slack ts strings sort in time order.
         return sorted((m for m in matching if not m.is_bot), key=lambda m: m.ts)
 
     def clear_channel(self, channel_id: str) -> None:
+        """Forget every captured message in a channel (used before re-seeding a demo)."""
+        # Collect keys first: deleting from a dict while iterating it raises an error.
         for key in [key for key in self.messages if key[0] == channel_id]:
             del self.messages[key]
 
@@ -108,4 +115,5 @@ class Store:
         )
 
 
+#: The single shared instance; import this rather than creating another Store.
 store = Store()

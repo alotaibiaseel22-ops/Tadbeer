@@ -4,6 +4,7 @@ import FormField from '../components/FormField.jsx'
 import { UserIcon, LockIcon } from '../components/icons.jsx'
 import { useAuth } from '../context/AuthContext.jsx'
 
+/** Sign-in page. On success the token is stored by AuthContext and we go to the dashboard. */
 export default function Login() {
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
@@ -12,10 +13,12 @@ export default function Login() {
   const { user, login } = useAuth()
   const navigate = useNavigate()
 
+  // Already signed in: skip the form.
   if (user) return <Navigate to="/dashboard" replace />
 
   async function handleSubmit(event) {
-    event.preventDefault()
+    event.preventDefault() // stop the browser's full-page form submit
+    setError('')
     setError('')
     setSubmitting(true)
     try {

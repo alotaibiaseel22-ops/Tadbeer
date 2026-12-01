@@ -97,6 +97,8 @@ function TaskRow({ task }) {
   )
 }
 
+// [[phase, tasks], ...] in the order phases first appear. A Map (not an
+// object) keeps that insertion order, which is the plan's phase order.
 function groupByPhase(tasks) {
   const groups = new Map()
   for (const task of tasks) {
@@ -107,10 +109,14 @@ function groupByPhase(tasks) {
   return [...groups.entries()]
 }
 
+// Work Breakdown page: the WBS tasks grouped by phase, with live ClickUp
+// status and any edits made in ClickUp since the plan was published.
 export default function WorkBreakdown() {
   const { id } = useParams()
   const project = useProject(id)
   const { data: wbs, error } = usePolling(() => getWbs(id), 15000)
+  // A manual sync's result is shown until a poll arrives that is at least as
+  // fresh (compared by synced_at), so an older poll cannot hide it.
   const [override, setOverride] = useState(null)
   const [syncing, setSyncing] = useState(false)
   const [syncError, setSyncError] = useState(null)

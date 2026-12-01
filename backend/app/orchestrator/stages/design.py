@@ -194,9 +194,18 @@ Source:
 
 
 class DesignStage:
+    """Stage 4: draw the system design as Mermaid diagrams, one per DiagramKind."""
+
     kind = StageKind.DESIGN
 
     async def run(self, ctx: StageContext) -> StageResult:
+        """Generate diagrams, repair any that fail to parse, then deepen shallow ones.
+
+        Steps: (1) one full generation; (2) a second one only if whole diagram
+        kinds are missing; (3) up to FIX_ROUNDS targeted fixes of broken
+        diagrams, in parallel; (4) one optional expansion pass. Each diagram
+        becomes its own DIAGRAM artifact with the Mermaid source as its text.
+        """
         plan = artifact_data(ctx.run, ArtifactKind.PLAN)
         requirements = artifact_data(ctx.run, ArtifactKind.REQUIREMENTS)
 
@@ -208,9 +217,12 @@ class DesignStage:
             prompt += revision_context(ctx.run, ArtifactKind.DIAGRAM)
             prompt += FEEDBACK_TEMPLATE.format(feedback=ctx.feedback)
 
+        # [input, output] token totals across every model call in this stage.
+        # A list, so the nested functions below can add to it in place.
         tokens = [0, 0]
 
         async def generate(user: str) -> SystemDesign:
+            """One full design from the architect agent, normalised."""
             result = await run_agent(
                 SOLUTION_ARCHITECT,
                 output_model=SystemDesign,
@@ -224,6 +236,7 @@ class DesignStage:
             return _normalise(result.data)
 
         async def fix(diagram: Diagram, error: str) -> Diagram:
+            """Send one broken diagram plus Mermaid's parse error to the reviewer agent."""
             result = await run_agent(
                 DIAGRAM_REVIEWER,
                 output_model=Diagram,
@@ -259,6 +272,8 @@ class DesignStage:
             if not targets:
                 break
             log.warning("DESIGN fixing round %d: %s", round_number + 1, _report(problems))
+            # Fix all broken diagrams at once. return_exceptions=True means one
+            # failed fix does not cancel the others; failures are filtered out.
             fixed = await asyncio.gather(
                 *(fix(broken[kind], problems[kind]) for kind in targets),
                 return_exceptions=True,

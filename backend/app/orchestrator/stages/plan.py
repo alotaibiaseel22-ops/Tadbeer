@@ -47,9 +47,16 @@ feedback, but make the requested changes explicit.
 
 
 class PlanStage:
+    """Stage 2: requirements in, phases / milestones / risks out. Needs human approval."""
+
     kind = StageKind.PLAN
 
     async def run(self, ctx: StageContext) -> StageResult:
+        """Ask the planner agent for a ProjectPlan built from the approved requirements.
+
+        On a re-run after "request changes", the previous plan and the reviewer's
+        feedback are appended so the model revises rather than starts over.
+        """
         requirements = artifact_data(ctx.run, ArtifactKind.REQUIREMENTS)
         prompt = USER_TEMPLATE.format(requirements=json.dumps(requirements, indent=2))
         if ctx.feedback:
@@ -78,6 +85,7 @@ class PlanStage:
             ],
             input_tokens=result.input_tokens,
             output_tokens=result.output_tokens,
+            # Pause here: the plan is approved in Slack before the WBS is built.
             needs_approval=True,
             summary=summary,
         )

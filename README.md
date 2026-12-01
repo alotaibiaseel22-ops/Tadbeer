@@ -52,7 +52,7 @@ ClickUp, GitHub and Vercel stays there.
 | Backend | Python 3.12, FastAPI, Pydantic v2 |
 | Agents | CrewAI: one agent and task per stage (`backend/app/llm/crew.py`); `AGENT_FRAMEWORK=direct` falls back to plain OpenAI calls |
 | LLM | OpenAI GPT (`gpt-4o-mini` by default) with strict structured output per stage |
-| Slack | `slack-bolt` in Socket Mode — no public URL required |
+| Slack | `slack-bolt`, in Socket Mode (no public URL needed) or HTTP mode (`SLACK_MODE=http`) |
 | Jobs | In-process asyncio tasks; Slack listener and API share one process |
 | State | In memory (lost on restart); dashboard account in `users.json` |
 | Frontend | React 19 + Vite, Tailwind; username/password login against `users.json` |
@@ -78,9 +78,6 @@ make seed c=C0123456789     # run the backend with a canned conversation in that
 make e2e  c=C0123456789     # run all six stages for real and check the result
 ```
 
-Full setup, including the Slack app and each token, is in
-[docs/setup.md](docs/setup.md).
-
 ## Credentials required
 
 See `.env.example` for where to obtain each one. `make check` verifies all of them before you
@@ -104,16 +101,4 @@ backend/app/schemas/                 Pydantic models — also the LLM output sch
 backend/app/llm/                     CrewAI agents, OpenAI client, strict-schema converter
 backend/scripts/                     credential check, seed, end-to-end acceptance
 frontend/                            React + Vite dashboard
-docs/                                setup, architecture, requirements, demo script
 ```
-
-## Documentation
-
-| Document | What it covers |
-|---|---|
-| [docs/setup.md](docs/setup.md) | Getting every credential and running the system |
-| [docs/architecture.md](docs/architecture.md) | How it works and why it is shaped this way |
-| [docs/requirements.md](docs/requirements.md) | What the system must do, and how each is verified |
-| [docs/api.md](docs/api.md) | The REST and event-stream API |
-| [docs/demo.md](docs/demo.md) | The demonstration script, and what to do if a step fails |
-| [docs/evaluation.md](docs/evaluation.md) | What works, what it costs, and the honest limitations |

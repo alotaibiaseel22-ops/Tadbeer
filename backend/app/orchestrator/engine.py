@@ -267,6 +267,10 @@ def _record_audit(run: Run, stage: Stage, calls: audit.Collector) -> None:
 
 
 async def _fail(run: Run, stage: Stage, message: str, calls: audit.Collector) -> bool:
+    """Mark ``stage`` and its whole run as failed, keeping the audit trail and token cost.
+
+    Returns False so callers can ``return await _fail(...)`` to stop the pipeline.
+    """
     _record_audit(run, stage, calls)
     # A stage that failed on its third model call still spent the first two. The
     # collector is the only record of that, because the stage never got to

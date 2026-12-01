@@ -43,6 +43,7 @@ def _users_file_failure(exc: users.UsersFileError) -> HTTPException:
 
 
 async def _user_from(authorization: str | None) -> users.User:
+    """Resolve an ``Authorization: Bearer <token>`` header to a live account, or raise 401."""
     scheme, _, token = (authorization or "").partition(" ")
     claims = verify_token(token) if scheme.lower() == "bearer" else None
     if claims is None:
@@ -59,6 +60,10 @@ async def _user_from(authorization: str | None) -> users.User:
 
 
 async def require_dashboard_auth(authorization: str | None = Header(default=None)) -> None:
+    """Router-wide guard: enforce login only when DASHBOARD_AUTH is on.
+
+    Off by default so the dashboard works on localhost without accounts.
+    """
     if not settings.dashboard_auth:
         return
     await _user_from(authorization)
@@ -92,6 +97,8 @@ class LoginIn(BaseModel):
 
 
 class ProfileOut(BaseModel):
+    """A user as the dashboard sees them. Never includes the password hash."""
+
     id: str
     username: str
     created_at: str
@@ -117,6 +124,8 @@ class RegisterIn(BaseModel):
 
 
 class ProfileIn(BaseModel):
+    """Profile edit: only the fields sent are changed."""
+
     full_name: str | None = None
     email: str | None = None
     role: str | None = None
@@ -159,6 +168,11 @@ def _check_login(username: str, password: str) -> users.User | None:
 
 @router.post("/login", response_model=LoginOut)
 async def login(body: LoginIn) -> LoginOut:
+    """Exchange a username and password for a signed token.
+
+    The same message is returned for an unknown user and a wrong password, so
+    the endpoint cannot be used to discover which usernames exist.
+    """
     try:
         user = await asyncio.to_thread(_check_login, body.username.strip(), body.password)
     except users.UsersFileError as exc:
@@ -212,6 +226,7 @@ async def get_me(user: users.User = Depends(current_user)) -> ProfileOut:
 
 @router.patch("/me", response_model=ProfileOut)
 async def update_me(body: ProfileIn, user: users.User = Depends(current_user)) -> ProfileOut:
+    """Update the signed-in user's own profile. Username and password are not editable here."""
     try:
         updated = await asyncio.to_thread(
             users.update_profile, user.id, body.model_dump(exclude_none=True)
@@ -225,6 +240,7 @@ async def update_me(body: ProfileIn, user: users.User = Depends(current_user)) -
 
 @router.post("/me/password", status_code=status.HTTP_204_NO_CONTENT)
 async def change_my_password(body: PasswordIn, user: users.User = Depends(current_user)) -> None:
+    """Change password; the current one must be given, so a stolen token alone cannot."""
     try:
         await asyncio.to_thread(
             users.change_password, user.id, body.current_password, body.new_password

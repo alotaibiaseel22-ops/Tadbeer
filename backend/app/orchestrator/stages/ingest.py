@@ -70,9 +70,17 @@ def format_conversation(messages: list[SlackMessage]) -> str:
 
 
 class IngestStage:
+    """Stage 1: the Slack conversation in, structured Requirements out."""
+
     kind = StageKind.INGEST
 
     async def run(self, ctx: StageContext) -> StageResult:
+        """Extract requirements from the run's Slack messages.
+
+        Fails without retry when there is no usable conversation, since running
+        again would give the same result. On success the run is renamed after the
+        project name the model found.
+        """
         messages = await self._load_messages(ctx)
 
         if not messages:

@@ -10,6 +10,11 @@ import StatCard from '../components/StatCard.jsx'
 import { Badge, Card, PageHeader } from '../components/ui.jsx'
 import { CalendarIcon, CheckCircleIcon, CircleIcon, ClockIcon } from '../components/icons.jsx'
 
+// Timeline page for one project: every event of its run (stages, approvals,
+// ClickUp deviations, schedule changes) as a vertical list. The events are
+// built by the backend (app/api/activity.py); this page only displays them.
+
+// Colour of the dot on the timeline line, by event status.
 const DOT = {
   completed: 'bg-green-500',
   in_progress: 'bg-blue-500',
@@ -27,6 +32,7 @@ function TimelineList({ events }) {
         const last = index === events.length - 1
         return (
           <li key={event.id} className="relative flex gap-4 pb-6">
+            {/* The vertical connector line, drawn down to the next event (none after the last). */}
             {!last && <span className="absolute left-[5px] top-4 h-full w-px bg-slate-200" />}
             <span
               className={`relative z-10 mt-2 h-2.5 w-2.5 shrink-0 rounded-full ring-4 ring-white ${DOT[event.status]}`}
@@ -66,9 +72,12 @@ export default function Timeline() {
   const project = useProject(id)
   const { data: events } = usePolling(() => getRunActivity(id), 3000)
   const list = events || []
+  // count('pending', 'failed') = how many events have any of those statuses.
   const count = (...statuses) => list.filter((e) => statuses.includes(e.status)).length
 
   return (
+    // ProjectGate shows loading / not-found states, and calls this function
+    // with the run only once it has loaded.
     <ProjectGate {...project} run={project.data} title="Project Timeline">
       {(run) => (
         <div>
